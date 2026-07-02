@@ -7,7 +7,10 @@
 set -e
 
 TEAM_ID="H674XZA5GP"
-SIGN_ID="Developer ID Application: Bryan DiMaio ($TEAM_ID)"
+# Pinned by SHA-1 hash: two "Developer ID Application: Bryan DiMaio" certs
+# exist in the keychains, so the name alone is ambiguous to codesign.
+# This is the newer cert (issued 2026-05-29, expires 2031-05-30).
+SIGN_ID="4DBF22E41C477DA43E4CB4B3E48688C291AD0D0B"
 NOTARY_PROFILE="rew2mio-notary"
 APP_NAME="LogicBouncer"
 DMG_NAME="LogicBouncer-1.3.1"
