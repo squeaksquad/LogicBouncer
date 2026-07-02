@@ -20,7 +20,6 @@ from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 VENV        = os.path.expanduser("~/logic-bouncer-env")
 PYTHON_VER  = "python3.12"
 SITE        = os.path.join(VENV, "lib", PYTHON_VER, "site-packages")
-BREW_PYTHON = "/opt/homebrew/Cellar/python@3.12/3.12.13/Frameworks/Python.framework"
 
 # ---------------------------------------------------------------------------
 # Hidden imports — pyobjc frameworks register themselves dynamically
@@ -49,24 +48,12 @@ for pkg in ["ApplicationServices", "Cocoa", "Foundation", "Quartz", "CoreText", 
     hidden_imports += collect_submodules(pkg)
 
 # ---------------------------------------------------------------------------
-# Data files — Tk/Tcl libraries must be bundled explicitly on macOS
+# Data files
 # ---------------------------------------------------------------------------
-
-TCL_VERSION = "8.6"
-TK_BASE     = os.path.join(
-    BREW_PYTHON,
-    "Versions/3.12/lib",
-)
+# Tcl/Tk script libraries are auto-bundled by PyInstaller's _tkinter hook
+# (as _tcl_data/_tk_data) — no manual bundling needed since Tk 9.
 
 datas = []
-
-# Bundle Tcl/Tk libraries
-tcl_lib = os.path.join(TK_BASE, f"tcl{TCL_VERSION}")
-tk_lib  = os.path.join(TK_BASE, f"tk{TCL_VERSION}")
-if os.path.exists(tcl_lib):
-    datas.append((tcl_lib, f"tcl{TCL_VERSION}"))
-if os.path.exists(tk_lib):
-    datas.append((tk_lib,  f"tk{TCL_VERSION}"))
 
 # pyobjc framework data
 datas += collect_data_files("ApplicationServices")
@@ -112,7 +99,9 @@ exe = EXE(
     upx=False,
     console=False,       # no terminal window
     disable_windowed_traceback=False,
-    argv_emulation=True, # macOS: pass Apple Events through
+    argv_emulation=False, # Must stay False: pumping Apple Events in the
+                          # bootloader corrupts Tk 9 init when launched from
+                          # Finder (NSMenuItem assertion crash in TkpInit)
     target_arch="arm64", # M-series Mac; change to "x86_64" or "universal2" if needed
     codesign_identity=None,
     entitlements_file="entitlements.plist",
