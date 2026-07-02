@@ -194,7 +194,7 @@ def run_bounce(cfg, stop_event):
         trigger_bounce(app)
 
         print("  Confirming bounce options...")
-        if not confirm_bounce_options(app):
+        if not confirm_bounce_options(app, settings=cfg.get("bounce_settings")):
             print("  ERROR: bounce options dialog not found.")
             errors.append(f"{track['name']}: options dialog failed")
             clear_solo(app)

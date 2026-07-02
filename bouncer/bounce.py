@@ -8,7 +8,7 @@ import re
 import time
 import subprocess
 
-from .ax import ax_get, ax_set, ax_press, ax_find_first
+from .ax import ax_get, ax_set, ax_press, ax_find_first, ax_find_all
 
 
 BOUNCE_SETTLE = 0.5
@@ -131,10 +131,110 @@ def trigger_bounce(app=None):
     time.sleep(BOUNCE_SETTLE)
 
 
-def confirm_bounce_options(app, timeout=10.0) -> bool:
+# Each popup in Logic's bounce dialog is identified by its CURRENT value:
+# the value spaces below are mutually disjoint, so whichever space the
+# popup's value belongs to tells us which setting it controls. This avoids
+# depending on label text/positions, which vary across Logic versions.
+POPUP_VALUE_SPACES = {
+    "file_type":   ("WAVE", "AIFF", "CAF"),
+    "bit_depth":   ("8-bit", "16-bit", "24-bit", "32-bit Float"),
+    "sample_rate": ("44.1 kHz", "48 kHz", "88.2 kHz", "96 kHz",
+                    "176.4 kHz", "192 kHz"),
+    "mode":        ("Realtime", "Offline"),
+    "normalize":   ("Off", "Overload Protection Only", "On"),
+}
+
+CHECKBOX_TITLES = {
+    "audio_tail": "Include Audio Tail",
+    "tempo_info": "Include Tempo Information",
+}
+
+
+def _norm(s) -> str:
+    return re.sub(r"\s+", "", str(s)).lower()
+
+
+def _find_popup_for(win, key):
+    space = {_norm(v) for v in POPUP_VALUE_SPACES[key]}
+    for p in ax_find_all(win, role="AXPopUpButton", max_depth=8):
+        if _norm(ax_get(p, "AXValue") or "") in space:
+            return p
+    return None
+
+
+def _set_popup(popup, target) -> bool:
+    """Open a popup and pick the menu item matching target. Exact match
+    wins; else prefix match (so '32-bit Float' matches '32-bit …')."""
+    if _norm(ax_get(popup, "AXValue") or "") == _norm(target):
+        return True
+    ax_press(popup)
+    time.sleep(0.4)
+    menu  = ax_find_first(popup, role="AXMenu", max_depth=2)
+    items = ax_find_all(menu, role="AXMenuItem", max_depth=2) if menu else []
+    tnorm   = _norm(target)
+    tprefix = _norm(target.split()[0])
+    best = None
+    for item in items:
+        t = _norm(ax_get(item, "AXTitle") or "")
+        if t == tnorm:
+            best = item
+            break
+        if best is None and t.startswith(tprefix):
+            best = item
+    if best is None:
+        subprocess.run(  # close the open menu without selecting anything
+            ["osascript", "-e",
+             'tell application "System Events" to key code 53'],
+            capture_output=True)
+        return False
+    ax_press(best)
+    time.sleep(0.3)
+    return _norm(ax_get(popup, "AXValue") or "") == _norm(target)
+
+
+def _set_checkbox(win, title_contains: str, desired: bool) -> bool:
+    want = title_contains.lower()
+    for cb in ax_find_all(win, role="AXCheckBox", max_depth=8):
+        label = ((ax_get(cb, "AXTitle") or "") + " "
+                 + (ax_get(cb, "AXDescription") or "")).lower()
+        if want in label:
+            if bool(ax_get(cb, "AXValue")) != desired:
+                ax_press(cb)
+                time.sleep(0.2)
+            return True
+    return False
+
+
+def _apply_bounce_settings(win, settings: dict) -> None:
+    """Best-effort: set the user's chosen options in Logic's bounce dialog.
+    Only keys present in settings are touched; failures are logged and never
+    abort the bounce. Popups first — changing Mode can enable/disable the
+    checkboxes."""
+    for key in POPUP_VALUE_SPACES:
+        target = settings.get(key)
+        if not target:
+            continue
+        # Re-find fresh each time: changing one popup can rebuild the dialog
+        popup = _find_popup_for(win, key)
+        if popup is None or not _set_popup(popup, target):
+            print(f"  WARNING: could not set {key} to {target!r} "
+                  f"in the bounce dialog.")
+        else:
+            time.sleep(0.2)
+    for key, title in CHECKBOX_TITLES.items():
+        value = settings.get(key)
+        if value not in ("On", "Off"):
+            continue
+        if not _set_checkbox(win, title, value == "On"):
+            print(f"  WARNING: checkbox {title!r} not found "
+                  f"in the bounce dialog.")
+
+
+def confirm_bounce_options(app, timeout=10.0, settings=None) -> bool:
     """
-    Wait for Logic's bounce options dialog and click OK.
-    Leaves all format/quality settings as-is.
+    Wait for Logic's bounce options dialog, apply any user-chosen settings
+    (see _apply_bounce_settings), and click OK. Settings not present in
+    `settings` are left exactly as-is.
 
     Only a window whose title looks like the bounce dialog is confirmed
     immediately. Other OK-bearing windows (an unfreeze prompt, a stray
@@ -154,6 +254,10 @@ def confirm_bounce_options(app, timeout=10.0) -> bool:
                 continue
             title = ax_get(w, "AXTitle") or ""
             if "bounc" in title.lower():
+                if settings:
+                    _apply_bounce_settings(w, settings)
+                    ok = ax_find_first(w, role="AXButton", title="OK",
+                                       max_depth=3) or ok
                 ax_press(ok)
                 time.sleep(BOUNCE_SETTLE)
                 return True

@@ -154,6 +154,71 @@ class CardRow(tk.Canvas):
         paint(self.content)
 
 
+class SlimScrollbar(tk.Canvas):
+    """macOS-style scrollbar: slim rounded thumb, no arrows, no trough.
+    Drop-in for ttk.Scrollbar's set()/command protocol."""
+
+    def __init__(self, parent, ui, command=None, width=10):
+        self._ui      = ui
+        self._command = command
+        self._first, self._last = 0.0, 1.0
+        self._drag = None
+        super().__init__(parent, width=width, bg=parent.cget("bg"),
+                         highlightthickness=0, bd=0)
+        self.bind("<Configure>", lambda e: self._redraw())
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>",
+                  lambda e: setattr(self, "_drag", None))
+
+    def set(self, first, last):
+        self._first, self._last = float(first), float(last)
+        self._redraw()
+
+    def _thumb(self):
+        h = self.winfo_height()
+        span = self._last - self._first
+        if span >= 1.0 or span <= 0.0 or h <= 0:
+            return None
+        size = max(int(h * span), 26)
+        y = int(self._first / max(1.0 - span, 1e-6) * (h - size))
+        return y, y + size
+
+    def _redraw(self):
+        self.delete("all")
+        thumb = self._thumb()
+        if thumb is None:
+            return
+        y1, y2 = thumb
+        w = self.winfo_width()
+        r = max((w - 4) // 2, 2)
+        _round_rect(self, 2, y1 + 2, w - 2, y2 - 2, r,
+                    fill=self._ui.c_scroll, outline=self._ui.c_scroll)
+
+    def _on_press(self, event):
+        thumb = self._thumb()
+        if thumb is None:
+            return
+        y1, y2 = thumb
+        if y1 <= event.y <= y2:
+            self._drag = (event.y, self._first)
+        else:
+            span = self._last - self._first
+            self._moveto(event.y / max(self.winfo_height(), 1) - span / 2)
+
+    def _on_drag(self, event):
+        if self._drag is None:
+            return
+        y0, first0 = self._drag
+        self._moveto(first0 + (event.y - y0) / max(self.winfo_height(), 1))
+
+    def _moveto(self, frac):
+        span = self._last - self._first
+        frac = max(0.0, min(frac, 1.0 - span))
+        if self._command:
+            self._command("moveto", frac)
+
+
 class BouncerUI:
     """
     Single-window UI that starts in a loading state and transitions in-place
@@ -169,6 +234,20 @@ class BouncerUI:
         carries the AX app reference so bounce_fn needs no closure over it.
     """
 
+    # Choices offered in the Bounce Settings dialog. The strings must match
+    # Logic's bounce-dialog popup values — bounce.py matches them via AX.
+    KEEP = "Keep current"
+    BOUNCE_SETTINGS = [
+        ("File Type",   "file_type",   ["WAVE", "AIFF", "CAF"]),
+        ("Bit Depth",   "bit_depth",   ["16-bit", "24-bit", "32-bit Float"]),
+        ("Sample Rate", "sample_rate", ["44.1 kHz", "48 kHz", "88.2 kHz",
+                                        "96 kHz", "176.4 kHz", "192 kHz"]),
+        ("Mode",        "mode",        ["Offline", "Realtime"]),
+        ("Normalize",   "normalize",   ["Off", "Overload Protection Only", "On"]),
+        ("Include Audio Tail",        "audio_tail", ["On", "Off"]),
+        ("Include Tempo Information", "tempo_info", ["On", "Off"]),
+    ]
+
     def __init__(self, loader_fn, bounce_fn=None):
         self._loader_fn = loader_fn
         self._bounce_fn = bounce_fn
@@ -179,6 +258,7 @@ class BouncerUI:
         self._drag_row   = None
         self._drag_y     = 0
         self.rows        = []
+        self._bounce_settings = {}
 
         self.root = tk.Tk()
         self.root.title("Logic Bouncer")
@@ -213,6 +293,7 @@ class BouncerUI:
         self.c_hover     = "#35353b"  # hovered rows/buttons
         self.c_field     = "#26262b"  # entry fields
         self.c_border    = "#3a3a41"  # hairline borders
+        self.c_scroll    = "#4b4b53"  # scrollbar thumb
         self.c_text      = "#ececf1"
         self.c_muted     = "#a0a0a8"
         self.c_accent    = "#3d7bfd"
@@ -232,19 +313,12 @@ class BouncerUI:
         root.configure(bg=self.c_bg)
         self._dark_titlebar(root)
 
-        # Style the only ttk widgets (scrollbar, progressbar) to match — the
+        # Style the only remaining ttk widget (the loading progressbar) — the
         # aqua theme ignores color options, so switch to clam first.
+        # Scrollbars are the custom SlimScrollbar, not ttk.
         try:
             style = ttk.Style(root)
             style.theme_use("clam")
-            style.configure(
-                "Vertical.TScrollbar",
-                background=self.c_hover, troughcolor=self.c_card,
-                bordercolor=self.c_card, arrowcolor=self.c_muted,
-                relief="flat",
-            )
-            style.map("Vertical.TScrollbar",
-                      background=[("active", self.c_border)])
             style.configure(
                 "Horizontal.TProgressbar",
                 background=self.c_accent, troughcolor=self.c_panel,
@@ -336,9 +410,15 @@ class BouncerUI:
                                      font=self.f_body, padx=18, pady=7,
                                      command=self._request_stop)
         # _stop_btn starts unpacked; swapped in during a bounce run
+        self._settings_btn = RoundButton(bf, text="Bounce Settings…", ui=self,
+                                         font=self.f_body, padx=14, pady=7,
+                                         command=self._show_bounce_settings)
+        self._settings_btn.pack(side="right", padx=(0, 8))
 
         root.bind("<Return>", lambda e: self._confirm())
-        root.bind("<Escape>", lambda e: root.destroy())
+        # Esc deliberately does NOT quit the app; it only cancels an
+        # in-progress name edit (bound on the entry itself).
+        root.bind("<Button-1>", self._click_outside_edit, add="+")
 
         # 2. Naming + Output Folder — fixed height, above action buttons
         bottom_fixed = tk.Frame(root, bg=self.c_bg)
@@ -534,7 +614,7 @@ class BouncerUI:
         # Created now for early event-binding; NOT packed until _on_load_success().
         self._track_canvas = tk.Canvas(lf, borderwidth=0, highlightthickness=0,
                                        bg=self.c_card)
-        self._track_sb = ttk.Scrollbar(lf, orient="vertical",
+        self._track_sb = SlimScrollbar(lf, ui=self,
                                        command=self._track_canvas.yview)
         self.inner = tk.Frame(self._track_canvas, bg=self.c_card)
         self.inner.bind(
@@ -785,6 +865,60 @@ class BouncerUI:
             else:  # aux
                 r["var"].set(False)
 
+    # ── Bounce settings ──────────────────────────────────────────────────────
+
+    def _show_bounce_settings(self):
+        """Dialog for Logic's bounce-dialog options. 'Keep current' (the
+        default) means the option is left exactly as Logic last used it."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Bounce Settings")
+        dlg.configure(bg=self.c_bg)
+        dlg.transient(self.root)
+        dlg.resizable(False, False)
+        self._dark_titlebar(dlg)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
+
+        tk.Label(
+            dlg,
+            text="Applied in Logic's bounce dialog before each bounce.\n"
+                 "“Keep current” leaves Logic's last-used value untouched.",
+            font=self.f_small, fg=self.c_muted, bg=self.c_bg, justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="w",
+               padx=16, pady=(14, 10))
+
+        settings_vars = {}
+        for i, (label, key, choices) in enumerate(self.BOUNCE_SETTINGS, start=1):
+            tk.Label(dlg, text=label, font=self.f_small, fg=self.c_muted,
+                     bg=self.c_bg, anchor="e").grid(
+                row=i, column=0, sticky="e", padx=(16, 8), pady=3)
+            v = tk.StringVar(value=self._bounce_settings.get(key, self.KEEP))
+            settings_vars[key] = v
+            tk.OptionMenu(dlg, v, self.KEEP, *choices).grid(
+                row=i, column=1, sticky="ew", padx=(0, 16), pady=3)
+        dlg.columnconfigure(1, weight=1)
+
+        def _save():
+            self._bounce_settings = {
+                k: v.get() for k, v in settings_vars.items()
+                if v.get() != self.KEEP
+            }
+            dlg.destroy()
+
+        bf = tk.Frame(dlg, bg=self.c_bg)
+        bf.grid(row=len(self.BOUNCE_SETTINGS) + 1, column=0, columnspan=2,
+                pady=(12, 14))
+        RoundButton(bf, text="Cancel", ui=self, font=self.f_body,
+                    padx=16, pady=6, command=dlg.destroy).pack(
+            side="left", padx=4)
+        RoundButton(bf, text="Save", kind="primary", ui=self, font=self.f_body,
+                    padx=20, pady=6, command=_save).pack(side="left", padx=4)
+
+        dlg.update_idletasks()
+        w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
+        sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+        dlg.geometry(f"+{(sw - w) // 2}+{(sh - h) // 2}")
+        dlg.grab_set()
+
     # ── Clean names ──────────────────────────────────────────────────────────
 
     @staticmethod
@@ -824,6 +958,7 @@ class BouncerUI:
         dlg.minsize(400, 300)
         dlg.configure(bg=self.c_bg)
         self._dark_titlebar(dlg)
+        dlg.bind("<Escape>", lambda e: dlg.destroy())
 
         # Header — packed first so it sits at the top
         tk.Label(
@@ -850,7 +985,7 @@ class BouncerUI:
         list_frame.pack(fill="both", expand=True, padx=12, pady=(0, 10))
         canvas = tk.Canvas(list_frame, borderwidth=0, highlightthickness=0,
                            bg=self.c_card)
-        sb = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
+        sb = SlimScrollbar(list_frame, ui=self, command=canvas.yview)
         inner = tk.Frame(canvas, bg=self.c_card)
         inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.create_window((0, 0), window=inner, anchor="nw")
@@ -903,14 +1038,14 @@ class BouncerUI:
     def _add_row(self, track: dict):
         kind  = track.get("kind", "track")
         card = CardRow(self.inner, ui=self, cursor="fleur")
-        card.pack(fill="x", padx=8, pady=3)
+        card.pack(fill="x", padx=8, pady=2)
         frame = card.content
         frame.configure(cursor="fleur")
 
         var = tk.BooleanVar(value=(kind == "track"))
         var.trace_add("write", lambda *_: self._update_preview())
         tk.Checkbutton(frame, variable=var, bg=self.c_panel).pack(
-            side="left", padx=(4, 0), pady=5)
+            side="left", padx=(4, 0), pady=2)
 
         name_frame = tk.Frame(frame, bg=self.c_panel, cursor="fleur")
         name_frame.pack(side="left", fill="x", expand=True, padx=(4, 0))
@@ -937,7 +1072,7 @@ class BouncerUI:
 
         tk.Label(frame, text=f"{track['number']}",
                  fg=self.c_muted, bg=self.c_panel, font=self.f_mono,
-                 anchor="e", width=4).pack(side="right", padx=(4, 4), pady=5)
+                 anchor="e", width=4).pack(side="right", padx=(4, 4), pady=2)
 
         row = {
             "var": var, "track": track, "frame": card,
@@ -997,7 +1132,7 @@ class BouncerUI:
         for r in self.rows:
             r["frame"].pack_forget()
         for r in self.rows:
-            r["frame"].pack(fill="x", padx=8, pady=3)
+            r["frame"].pack(fill="x", padx=8, pady=2)
 
     # ── Inline name editing ──────────────────────────────────────────────────
 
@@ -1016,7 +1151,15 @@ class BouncerUI:
         entry.focus_set()
         entry.bind("<Return>",   lambda e, r=row: (self._commit_name_edit(r), "break")[1])
         entry.bind("<Escape>",   lambda e, r=row: self._cancel_name_edit(r))
-        entry.bind("<FocusOut>", lambda e, r=row: self._commit_name_edit(r))
+        entry.bind("<FocusOut>", lambda e, r=row: self._cancel_name_edit(r))
+
+    def _click_outside_edit(self, event):
+        """Clicking anywhere other than the active name entry cancels the
+        edit — only Return commits. (Bound on root: clicks on Labels/Canvas
+        don't move focus in Tk, so FocusOut alone isn't enough.)"""
+        for row in self.rows:
+            if row["editing"] and event.widget is not row["name_entry"]:
+                self._cancel_name_edit(row)
 
     def _commit_name_edit(self, row):
         if not row["editing"]:
@@ -1097,6 +1240,7 @@ class BouncerUI:
             "app":            self._app,   # passed through so bounce_fn needs no closure
             "all_tracks":     self.all_tracks,  # full visible list for home_to_top sizing
             "deduplicate_names": self.deduplicate_names.get(),
+            "bounce_settings":   dict(self._bounce_settings),
         }
         if self._bounce_fn:
             self._begin_bounce(cfg)
