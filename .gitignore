@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+
+# PyInstaller output
+build/
+dist/
+
+# Local Claude Code settings
+.claude/settings.local.json

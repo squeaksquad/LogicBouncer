@@ -1,0 +1,845 @@
+"""
+bouncer/ui.py
+Tkinter UI — track checklist, naming options, drag-to-reorder.
+Knows nothing about Logic or AX directly.
+Returns a result dict or None (cancelled).
+"""
+
+import os
+import re
+import subprocess
+import threading
+import tkinter as tk
+import tkinter.font as tkfont
+from tkinter import ttk, messagebox, filedialog
+
+from .bounce import build_filename
+from .logic import get_project_bounces_folder, get_folder_states
+
+
+class BouncerUI:
+    """
+    Single-window UI that starts in a loading state and transitions in-place
+    once tracks are available.
+
+    loader_fn(post_status) → (tracks, app)
+        Called on a background thread. Calls post_status(text) to update the
+        status label, returns (tracks, app) on success, or raises RuntimeError
+        with a user-readable message on failure.
+
+    bounce_fn(cfg, stop_event) → (completed, errors)
+        Called on a background thread when the user clicks Start. cfg["app"]
+        carries the AX app reference so bounce_fn needs no closure over it.
+    """
+
+    def __init__(self, loader_fn, bounce_fn=None):
+        self._loader_fn = loader_fn
+        self._bounce_fn = bounce_fn
+        self._app        = None
+        self.all_tracks  = []
+        self.stop_event  = threading.Event()
+        self.result      = None
+        self._drag_row   = None
+        self._drag_y     = 0
+        self.rows        = []
+
+        self.root = tk.Tk()
+        self.root.title("Logic Bouncer")
+        self.root.resizable(True, True)
+        self._build_ui()
+
+        self.root.update_idletasks()
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        w, h = 480, 650
+        self.root.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+        self.root.minsize(480, 500)
+
+        # Kick off background loading before entering the mainloop so the
+        # spinner starts animating as soon as the window first appears.
+        self._start_loading()
+        self.root.mainloop()
+
+    # ── Build ────────────────────────────────────────────────────────────────
+
+    def _build_ui(self):
+        root = self.root
+        self._load_gated = []
+
+        # ── Title (top) ──────────────────────────────────────────────────────
+        tk.Label(root, text="Logic Pro Batch Bouncer",
+                 font=("Helvetica", 13, "bold")).pack(pady=(10, 1))
+        tk.Label(root, text="Check tracks • drag to reorder",
+                 fg="gray", font=("Helvetica", 10)).pack()
+
+        # ── Pack order determines resize priority.  Fixed sections are packed
+        #    with side="bottom" first (bottommost first) so Tkinter reserves
+        #    their space before allocating anything to the flexible track list.
+        #    The track list is packed last with expand=True and absorbs all
+        #    remaining vertical space.
+
+        # 1. Action buttons — very bottom
+        bf = tk.Frame(root)
+        bf.pack(side="bottom", pady=(2, 10))
+        self._cancel_btn = tk.Button(bf, text="Cancel", width=8,
+                                     command=self.root.destroy)
+        self._cancel_btn.pack(side="left", padx=4)
+        self._start_btn = tk.Button(bf, text="▶  Start Bouncing", width=16,
+                                    font=("Helvetica", 11, "bold"),
+                                    command=self._confirm, state="disabled")
+        self._start_btn.pack(side="left", padx=4)
+        self._load_gated.append(self._start_btn)
+        self._stop_btn = tk.Button(bf, text="⏹  Stop", width=16,
+                                   font=("Helvetica", 11, "bold"),
+                                   command=self._request_stop)
+        # _stop_btn starts unpacked; swapped in during a bounce run
+
+        root.bind("<Return>", lambda e: self._confirm())
+        root.bind("<Escape>", lambda e: root.destroy())
+
+        # 2. Naming + Output Folder — fixed height, above action buttons
+        bottom_fixed = tk.Frame(root)
+        bottom_fixed.pack(side="bottom", fill="x", padx=10, pady=(0, 4))
+
+        # Naming
+        nf = tk.LabelFrame(bottom_fixed, text="Naming", padx=8, pady=4)
+        nf.pack(fill="x", pady=(0, 4))
+        nf.columnconfigure(1, weight=1)
+        nf.columnconfigure(3, weight=1)
+
+        self.vars = {}
+        fields = [
+            ("Prefix:", "prefix", ""),
+            ("Suffix:", "suffix", ""),
+            ("Start #:", "start", "1"),
+            ("Padding:", "padding", "2"),
+        ]
+        for i, (lbl, key, default) in enumerate(fields):
+            col = (i % 2) * 2
+            row = i // 2
+            tk.Label(nf, text=lbl, anchor="e").grid(
+                row=row, column=col, sticky="e", pady=2, padx=(0, 2)
+            )
+            v = tk.StringVar(value=default)
+            self.vars[key] = v
+            tk.Entry(nf, textvariable=v, width=10).grid(
+                row=row, column=col + 1, sticky="ew", pady=2, padx=(0, 8)
+            )
+
+        self.number_first = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            nf, text="Number before prefix",
+            variable=self.number_first,
+            command=self._update_preview,
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
+        self.deduplicate_names = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            nf, text="Deduplicate names",
+            variable=self.deduplicate_names,
+        ).grid(row=2, column=2, columnspan=2, sticky="w", pady=(2, 0))
+
+        self.preview = tk.Label(
+            nf, text="", fg="#4488ff", font=("Courier", 10), anchor="w"
+        )
+        self.preview.grid(row=3, column=0, columnspan=4, sticky="w", pady=(0, 2))
+
+        for v in self.vars.values():
+            v.trace_add("write", lambda *_: self._update_preview())
+        self._update_preview()
+
+        # Output folder
+        of = tk.LabelFrame(bottom_fixed, text="Output Folder", padx=8, pady=4)
+        of.pack(fill="x")
+
+        folder_row = tk.Frame(of)
+        folder_row.pack(fill="x")
+
+        self.output_folder   = tk.StringVar(value="")
+        self._folder_display = tk.StringVar(value="Default (Logic's last used folder)")
+
+        def _browse():
+            initial = (
+                get_project_bounces_folder(self._app)
+                if self._app is not None
+                else None
+            ) or os.path.expanduser("~")
+            path = filedialog.askdirectory(title="Choose output folder", initialdir=initial)
+            if path:
+                self.output_folder.set(path)
+                self._folder_display.set(path)
+                folder_label.config(fg="SystemButtonText")
+
+        tk.Button(folder_row, text="Browse…", command=_browse).pack(side="right")
+
+        folder_label = tk.Label(
+            folder_row,
+            textvariable=self._folder_display,
+            fg="gray", font=("Courier", 10), anchor="w",
+        )
+        folder_label.pack(side="left", fill="x", expand=True)
+        folder_label.bind(
+            "<Configure>",
+            lambda e: _truncate_label(folder_label, self._folder_display.get()),
+        )
+
+        def _truncate_label(lbl, full_text):
+            lbl.update_idletasks()
+            avail = lbl.winfo_width()
+            if avail <= 1:
+                return
+            font = tkfont.Font(font=lbl.cget("font"))
+            if font.measure(full_text) <= avail:
+                lbl.config(text=full_text)
+                return
+            ellipsis = "…"
+            trimmed = full_text
+            while trimmed and font.measure(ellipsis + trimmed) > avail:
+                trimmed = trimmed[1:]
+            lbl.config(text=ellipsis + trimmed)
+
+        self._folder_display.trace_add(
+            "write",
+            lambda *_: _truncate_label(folder_label, self._folder_display.get()),
+        )
+
+        # 3. Filter button rows (top, fixed)
+        # Row 1: selection filters (load-gated)
+        fb1 = tk.Frame(root)
+        fb1.pack(fill="x", padx=10, pady=(6, 0))
+        for txt, cmd in [
+            ("All",               lambda: [r["var"].set(True)  for r in self.rows]),
+            ("None",              lambda: [r["var"].set(False) for r in self.rows]),
+            ("Child tracks only", self._select_children_only),
+            ("Smart select",      self._smart_select),
+        ]:
+            btn = tk.Button(fb1, text=txt, command=cmd, padx=6, pady=2, state="disabled")
+            btn.pack(side="left", padx=4, pady=2)
+            self._load_gated.append(btn)
+
+        # Row 2: project/utility buttons
+        fb2 = tk.Frame(root)
+        fb2.pack(fill="x", padx=10, pady=(0, 2))
+        self._load_project_btn = tk.Button(fb2, text="Load Project",
+                                           command=self._launch_logic,
+                                           padx=6, pady=2)
+        self._load_project_btn.pack(side="left", padx=4, pady=2)
+        self._reload_btn = tk.Button(fb2, text="↺ Reload", command=self._retry,
+                                     padx=6, pady=2)
+        # _reload_btn NOT packed until _on_load_success()
+        self._clean_btn = tk.Button(fb2, text="Clean names",
+                                    command=self._clean_names,
+                                    padx=6, pady=2, state="disabled")
+        # _clean_btn NOT packed until _on_load_success() so it sits right of ↺ Reload
+        self._load_gated.append(self._clean_btn)
+
+        # 4. Track list — flexible, fills all remaining space between top and bottom
+        lf = tk.LabelFrame(root, text="Tracks", padx=4, pady=2)
+        lf.pack(fill="both", expand=True, padx=10, pady=(0, 4))
+        self._tracks_lf = lf
+
+        # ── Loading / error pane ─────────────────────────────────────────────
+        # Visible until _on_load_success(); hidden and replaced by the canvas.
+        self._load_pane = tk.Frame(lf)
+        self._load_pane.pack(fill="both", expand=True)
+
+        # pack(expand=True) without fill centres _center in its parent
+        _center = tk.Frame(self._load_pane)
+        _center.pack(expand=True)
+
+        self._load_status_var = tk.StringVar(value="Connecting to Logic Pro…")
+        self._load_status_lbl = tk.Label(
+            _center, textvariable=self._load_status_var,
+            font=("Helvetica", 11), fg="#555555",
+            wraplength=400, justify="center",
+        )
+        self._load_status_lbl.pack()
+
+        self._load_bar = ttk.Progressbar(_center, mode="indeterminate", length=240)
+        self._load_bar.pack(pady=(8, 0))
+
+        # Retry / Launch buttons live here but are not packed until _on_load_error()
+        self._retry_btn = tk.Button(_center, text="Retry", width=14,
+                                    command=self._retry)
+        self._launch_btn = tk.Button(_center, text="Launch Logic Pro", width=18,
+                                     command=self._launch_logic)
+
+        # ── Track canvas / scrollbar ─────────────────────────────────────────
+        # Created now for early event-binding; NOT packed until _on_load_success().
+        self._track_canvas = tk.Canvas(lf, borderwidth=0, highlightthickness=0)
+        self._track_sb = ttk.Scrollbar(lf, orient="vertical",
+                                       command=self._track_canvas.yview)
+        self.inner = tk.Frame(self._track_canvas)
+        self.inner.bind(
+            "<Configure>",
+            lambda e: self._track_canvas.configure(
+                scrollregion=self._track_canvas.bbox("all")
+            ),
+        )
+        self._canvas_win = self._track_canvas.create_window(
+            (0, 0), window=self.inner, anchor="nw"
+        )
+        self._track_canvas.configure(yscrollcommand=self._track_sb.set)
+        self._track_canvas.bind(
+            "<Configure>",
+            lambda e: self._track_canvas.itemconfig(
+                self._canvas_win, width=e.width
+            ),
+        )
+        self._track_canvas.bind(
+            "<MouseWheel>",
+            lambda e: self._track_canvas.yview_scroll(-(e.delta // 120), "units"),
+        )
+
+        self.rows = []
+
+
+    # ── Loading state ────────────────────────────────────────────────────────
+
+    def _start_loading(self) -> None:
+        """Start the spinner and kick off the background load thread."""
+        self._load_bar.start(12)
+
+        def _run():
+            try:
+                tracks, app = self._loader_fn(
+                    lambda txt: self.root.after(0, lambda: self.set_load_status(txt))
+                )
+                self.root.after(0, lambda: self._on_load_success(tracks, app))
+            except Exception as e:
+                msg = str(e)
+                self.root.after(0, lambda: self._on_load_error(msg))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def set_load_status(self, text: str) -> None:
+        """Update the status label from the background thread via root.after()."""
+        self._load_status_var.set(text)
+
+    def _on_load_success(self, tracks: list, app) -> None:
+        """
+        Called on the main thread once the loader succeeds.
+        Hides the loading pane, populates the track list in-place, enables controls.
+        """
+        self.all_tracks = tracks
+        self._app = app
+
+        # Swap loading pane out, track canvas in
+        self._load_bar.stop()
+        self._load_pane.pack_forget()
+        self._track_sb.pack(side="right", fill="y")
+        self._track_canvas.pack(side="left", fill="both", expand=True)
+
+        for t in tracks:
+            self._add_row(t)
+
+        for w in self._load_gated:
+            w.config(state="normal")
+
+        # Show Reload and Clean names buttons now that tracks are populated
+        self._reload_btn.pack(side="left", padx=4, pady=2)
+        self._clean_btn.pack(side="left", padx=4, pady=2)
+
+        # Set padding width based on session size.
+        total = len(self.rows)
+        if total < 10:
+            padding = 1
+        elif total < 100:
+            padding = 2
+        elif total < 1000:
+            padding = 3
+        else:
+            padding = 4
+        self.vars["padding"].set(str(padding))
+
+        self._update_preview()
+
+        # Apply smart selection as the default once the UI is fully rendered.
+        self.root.after(100, self._smart_select)
+
+        # Bring the LogicBouncer window to the front after a short delay so
+        # Logic Pro has time to finish its own post-AX operations first.
+        self.root.after(1500, lambda: (self.root.lift(), self.root.focus_force()))
+
+    def _on_load_error(self, msg: str) -> None:
+        """
+        Called on the main thread when the loader raises.
+        Replaces the spinner with a red error message, a Retry button, and a
+        Launch Logic Pro button.
+        """
+        self._load_bar.stop()
+        self._load_bar.pack_forget()
+        self._load_status_lbl.config(fg="#cc0000")
+        self._load_status_var.set(msg)
+        self._retry_btn.pack(pady=(12, 0))
+        self._launch_btn.pack(pady=(6, 0))
+
+    def _retry(self) -> None:
+        """Reset to loading state and re-run the loader. Also serves as Reload."""
+        # Discard any rows from a partial previous attempt
+        for r in self.rows:
+            r["frame"].destroy()
+        self.rows.clear()
+        self._app = None
+        self.all_tracks = []
+
+        # If a previous success had shown the canvas, hide it again
+        self._track_canvas.pack_forget()
+        self._track_sb.pack_forget()
+
+        # Disable controls again
+        for w in self._load_gated:
+            w.config(state="disabled")
+
+        # Reset loading pane to initial state
+        self._retry_btn.pack_forget()
+        self._launch_btn.pack_forget()
+        self._reload_btn.pack_forget()
+        self._clean_btn.pack_forget()
+        self._load_status_lbl.config(fg="#555555")
+        self._load_status_var.set("Connecting to Logic Pro…")
+        self._load_bar.pack(pady=(8, 0))
+
+        if not self._load_pane.winfo_ismapped():
+            self._load_pane.pack(fill="both", expand=True)
+
+        self._start_loading()
+
+    def _launch_logic(self) -> None:
+        """Launch Logic Pro and poll until a project with tracks is found."""
+        subprocess.run(["open", "-a", "Logic Pro"], capture_output=True)
+        # Reset to a clean polling state
+        self._launch_btn.pack_forget()
+        self._retry_btn.pack_forget()
+        self._load_status_lbl.config(fg="#555555")
+        self._load_bar.pack(pady=(8, 0))
+        self._load_bar.start(12)
+        self.set_load_status("Waiting for Logic Pro to open…")
+        self._poll_for_logic(30)  # 30 × 2 s ≈ 60 s timeout
+
+    def _poll_for_logic(self, attempts_remaining: int) -> None:
+        """
+        Try the loader once in a background thread. On failure, reschedule
+        after 2 s until attempts_remaining reaches zero, then show an error.
+        Status updates from the loader are suppressed during polling so the
+        "Waiting…" message stays visible the whole time.
+        """
+        def _run():
+            try:
+                tracks, app = self._loader_fn(lambda txt: None)
+                self.root.after(0, lambda: self._on_load_success(tracks, app))
+            except Exception:
+                if attempts_remaining > 1:
+                    self.root.after(2000,
+                                    lambda: self._poll_for_logic(attempts_remaining - 1))
+                else:
+                    self.root.after(0, lambda: self._on_load_error(
+                        "No project detected after 60 seconds.\n\n"
+                        "Please open a project in Logic Pro."
+                    ))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    # ── Track rows ───────────────────────────────────────────────────────────
+
+    def _select_children_only(self):
+        for r in self.rows:
+            r["var"].set(r["track"].get("kind", "track") == "track")
+
+    def _smart_select(self):
+        """
+        Select tracks according to the live folder state in Logic.
+
+        Collapsed folder children are INVISIBLE in the AX tree, so every
+        visible track is either the folder header itself, a sibling of a
+        folder, or a child of an EXPANDED folder.  A track is a child of a
+        folder only when:
+          1. That folder is expanded, AND
+          2. The track's number is consecutive with the previous visible
+             track's number (no gap).  A gap means the next track is a
+             sibling at the same nesting level, not a child.
+
+        Selection rules:
+          - Collapsed folder  → selected (represents its hidden children)
+          - Expanded folder   → deselected
+          - Consecutive track after an expanded folder (child) → selected
+          - Track after a number gap (sibling/standalone) → selected if kind=="track"
+          - aux → deselected
+        """
+        if self._app is None:
+            return
+
+        try:
+            folder_states = get_folder_states(self._app)
+        except Exception:
+            return
+
+        # Walk visible tracks in track-number order to assign each non-folder
+        # track to a parent folder (or None for siblings/standalones).
+        # A non-folder track inherits the current folder context only while
+        # track numbers remain strictly consecutive; any gap resets the context.
+        sorted_rows = sorted(self.rows, key=lambda r: r["track"]["number"])
+        parent_of: dict[int, int | None] = {}
+        current_folder: int | None = None
+        prev_num: int | None = None
+
+        for r in sorted_rows:
+            num  = r["track"]["number"]
+            kind = r["track"].get("kind", "track")
+            if kind == "folder":
+                current_folder = num
+            else:
+                if current_folder is not None and prev_num is not None and num == prev_num + 1:
+                    parent_of[num] = current_folder
+                else:
+                    # Gap or no preceding folder → sibling/standalone
+                    current_folder = None
+                    parent_of[num] = None
+            prev_num = num
+
+        for r in self.rows:
+            num  = r["track"]["number"]
+            kind = r["track"].get("kind", "track")
+
+            if kind == "folder":
+                state = folder_states.get(num, "expanded")
+                r["var"].set(state == "collapsed")
+
+            elif kind == "track":
+                pfn = parent_of.get(num)
+                if pfn is None:
+                    r["var"].set(True)  # sibling or standalone
+                else:
+                    state = folder_states.get(pfn, "expanded")
+                    r["var"].set(state == "expanded")
+
+            else:  # aux
+                r["var"].set(False)
+
+    # ── Clean names ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _clean_name(name: str) -> str:
+        """Strip DAW-generated suffixes; keep bare single digits, remove zero-padded ones."""
+        patterns = [
+            re.compile(r'\.\d{2,}_\d{2,}$'),                    # .01_04, .01_01
+            re.compile(r'[._](cm|bip|wav|aiff?)$', re.IGNORECASE), # .cm _cm .bip _bip .wav .aif .aiff
+            re.compile(r'\.0\d+$'),                              # .01, .001
+            re.compile(r' 0\d+$'),                               # " 01", " 001"
+        ]
+        prev = None
+        while prev != name:
+            prev = name
+            for pat in patterns:
+                name = pat.sub('', name)
+        return name.strip()
+
+    def _clean_names(self):
+        changes = [
+            (row, self._clean_name(row["track"]["name"]))
+            for row in self.rows
+            if not row["custom_name"]
+            and self._clean_name(row["track"]["name"]) != row["track"]["name"]
+            and self._clean_name(row["track"]["name"])
+        ]
+        if not changes:
+            messagebox.showinfo("Clean Names", "No names need cleaning.")
+            return
+        self._show_clean_preview(changes)
+
+    def _show_clean_preview(self, changes: list):
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Clean Names — Preview")
+        dlg.resizable(True, True)
+        dlg.transient(self.root)
+        dlg.minsize(400, 300)
+
+        # Header — packed first so it sits at the top
+        tk.Label(
+            dlg,
+            text=f"{len(changes)} name(s) will be updated:",
+            font=("Helvetica", 11, "bold"),
+        ).pack(pady=(12, 4), padx=12, anchor="w")
+
+        # Buttons — packed with side="bottom" BEFORE the list so Tkinter
+        # reserves their space first; the list then fills the remainder.
+        bf = tk.Frame(dlg)
+        bf.pack(side="bottom", pady=(0, 12))
+        tk.Button(bf, text="Cancel", width=8, command=dlg.destroy).pack(side="left", padx=4)
+        tk.Button(
+            bf, text="Apply", width=8,
+            font=("Helvetica", 10, "bold"),
+            command=lambda: self._apply_clean(changes, dlg),
+        ).pack(side="left", padx=4)
+
+        # Scrollable preview list — fills remaining space above the buttons
+        list_frame = tk.Frame(dlg)
+        list_frame.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+        canvas = tk.Canvas(list_frame, borderwidth=0, highlightthickness=0)
+        sb = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas)
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        for _row, cleaned in changes:
+            original = _row["track"]["name"]
+            line = tk.Frame(inner)
+            line.pack(fill="x", pady=1)
+            tk.Label(line, text=original, fg="gray", anchor="w").pack(side="left")
+            tk.Label(line, text=" → ", fg="gray").pack(side="left")
+            tk.Label(line, text=cleaned, anchor="w",
+                     font=("Helvetica", 10, "bold")).pack(side="left")
+
+        # Bind scroll on the canvas and every widget inside it so events that
+        # land on labels are forwarded to the canvas rather than ignored.
+        scroll_fn = lambda e: canvas.yview_scroll(-(e.delta // 120), "units")
+        canvas.bind("<MouseWheel>", scroll_fn)
+
+        def _bind_scroll(widget):
+            widget.bind("<MouseWheel>", scroll_fn)
+            for child in widget.winfo_children():
+                _bind_scroll(child)
+        _bind_scroll(inner)
+
+        dlg.update_idletasks()
+        w = 460
+        h = min(420, 80 + len(changes) * 22 + 60)
+        sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
+        dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+        dlg.grab_set()
+
+    def _apply_clean(self, changes: list, dlg: tk.Toplevel):
+        dlg.destroy()
+        for row, cleaned in changes:
+            original = row["track"]["name"]
+            row["custom_name"] = cleaned
+            row["name_label"].config(text=cleaned)
+            if not row["name_label"].winfo_ismapped():
+                row["name_label"].pack(side="left")
+            row["orig_label"].config(text=f"({original})")
+            if not row["orig_label"].winfo_ismapped():
+                row["orig_label"].pack(side="left", padx=(4, 0))
+        self._update_preview()
+
+    def _add_row(self, track: dict):
+        kind  = track.get("kind", "track")
+        frame = tk.Frame(self.inner, bd=1, relief="groove", cursor="fleur")
+        frame.pack(fill="x", pady=1, padx=2)
+
+        var = tk.BooleanVar(value=(kind == "track"))
+        var.trace_add("write", lambda *_: self._update_preview())
+        tk.Checkbutton(frame, variable=var).pack(side="left")
+
+        name_frame = tk.Frame(frame, cursor="fleur")
+        name_frame.pack(side="left", fill="x", expand=True, padx=(2, 0))
+
+        name_label = tk.Label(name_frame, text=track["name"], anchor="w", cursor="fleur")
+        name_label.pack(side="left")
+
+        orig_label = tk.Label(
+            name_frame, text="", fg="gray",
+            font=("Helvetica", 9, "italic"), anchor="w", cursor="fleur",
+        )
+        # orig_label and name_entry start unpacked; shown only when relevant
+        name_entry = tk.Entry(name_frame)
+
+        if kind != "track":
+            tk.Label(
+                frame,
+                text="folder" if kind == "folder" else "aux",
+                font=("Helvetica", 9, "italic"),
+                fg="gray",
+            ).pack(side="right", padx=6)
+
+        tk.Label(frame, text=f"#{track['number']}",
+                 fg="gray", anchor="e", width=5).pack(side="right", padx=4)
+
+        row = {
+            "var": var, "track": track, "frame": frame,
+            "name_label": name_label, "orig_label": orig_label,
+            "name_entry": name_entry, "custom_name": "", "editing": False,
+        }
+        self.rows.append(row)
+        self._bind_drag(frame, row)
+
+        for w in [name_frame, name_label, orig_label]:
+            w.bind("<Double-Button-1>", lambda e, r=row: self._start_name_edit(r))
+
+        # Bind scroll on the whole row so events landing on labels reach the canvas
+        def _bind_scroll(widget):
+            if not isinstance(widget, tk.Entry):
+                widget.bind("<MouseWheel>",
+                            lambda e: self._track_canvas.yview_scroll(
+                                -(e.delta // 120), "units"))
+            for child in widget.winfo_children():
+                _bind_scroll(child)
+        _bind_scroll(frame)
+
+    # ── Drag-to-reorder ──────────────────────────────────────────────────────
+
+    def _bind_drag(self, widget, row):
+        """Recursively bind drag events, skipping Entry widgets."""
+        if not isinstance(widget, tk.Entry):
+            widget.bind("<ButtonPress-1>",   lambda e, r=row: self._drag_start(e, r))
+            widget.bind("<B1-Motion>",       self._drag_motion)
+            widget.bind("<ButtonRelease-1>", self._drag_release)
+        for child in widget.winfo_children():
+            self._bind_drag(child, row)
+
+    def _drag_start(self, event, row):
+        self._drag_row = row
+        self._drag_y   = event.y_root
+
+    def _drag_motion(self, event):
+        if not self._drag_row:
+            return
+        dy  = event.y_root - self._drag_y
+        idx = self.rows.index(self._drag_row)
+        if dy < -18 and idx > 0:
+            self._swap(idx, idx - 1)
+            self._drag_y = event.y_root
+        elif dy > 18 and idx < len(self.rows) - 1:
+            self._swap(idx, idx + 1)
+            self._drag_y = event.y_root
+
+    def _drag_release(self, _event):
+        self._drag_row = None
+
+    def _swap(self, i: int, j: int):
+        self.rows[i], self.rows[j] = self.rows[j], self.rows[i]
+        for r in self.rows:
+            r["frame"].pack_forget()
+        for r in self.rows:
+            r["frame"].pack(fill="x", pady=1, padx=2)
+
+    # ── Inline name editing ──────────────────────────────────────────────────
+
+    def _start_name_edit(self, row):
+        if row["editing"]:
+            return
+        row["editing"] = True
+        entry = row["name_entry"]
+        row["name_label"].pack_forget()
+        if row["custom_name"]:
+            row["orig_label"].pack_forget()
+        entry.delete(0, "end")
+        entry.insert(0, row["custom_name"] or row["track"]["name"])
+        entry.pack(side="left", fill="x", expand=True)
+        entry.select_range(0, "end")
+        entry.focus_set()
+        entry.bind("<Return>",   lambda e, r=row: (self._commit_name_edit(r), "break")[1])
+        entry.bind("<Escape>",   lambda e, r=row: self._cancel_name_edit(r))
+        entry.bind("<FocusOut>", lambda e, r=row: self._commit_name_edit(r))
+
+    def _commit_name_edit(self, row):
+        if not row["editing"]:
+            return
+        row["editing"] = False
+        entry    = row["name_entry"]
+        value    = entry.get().strip()
+        original = row["track"]["name"]
+        entry.pack_forget()
+        if value and value != original:
+            row["custom_name"] = value
+            row["name_label"].config(text=value)
+            row["name_label"].pack(side="left")
+            row["orig_label"].config(text=f"({original})")
+            row["orig_label"].pack(side="left", padx=(4, 0))
+        else:
+            row["custom_name"] = ""
+            row["name_label"].config(text=original)
+            row["name_label"].pack(side="left")
+        self._update_preview()
+
+    def _cancel_name_edit(self, row):
+        if not row["editing"]:
+            return
+        row["editing"] = False
+        row["name_entry"].pack_forget()
+        row["name_label"].pack(side="left")
+        if row["custom_name"]:
+            row["orig_label"].pack(side="left", padx=(4, 0))
+
+    # ── Preview / confirm ────────────────────────────────────────────────────
+
+    def _update_preview(self):
+        if not getattr(self, "rows", None):
+            return
+        selected_count = sum(1 for r in self.rows if r["var"].get())
+        total_count    = len(self.rows)
+        self._tracks_lf.config(text=f"Tracks — {selected_count} of {total_count} selected")
+        try:
+            prefix  = self.vars["prefix"].get().strip()
+            suffix  = self.vars["suffix"].get().strip()
+            start   = int(self.vars["start"].get() or 1)
+            padding = int(self.vars["padding"].get() or 2)
+            nf      = self.number_first.get()
+            name    = next(
+                (r["custom_name"] or r["track"]["name"] for r in self.rows if r["var"].get()),
+                "TrackName",
+            )
+            self.preview.config(
+                text=build_filename(prefix, suffix, start, padding, name, nf) + ".wav"
+            )
+        except ValueError:
+            self.preview.config(text="(invalid number)")
+
+    def _confirm(self):
+        selected_rows = [r for r in self.rows if r["var"].get()]
+        selected = [r["track"] for r in selected_rows]
+        if not selected:
+            messagebox.showwarning("No tracks selected", "Check at least one track.")
+            return
+        try:
+            start   = int(self.vars["start"].get())
+            padding = int(self.vars["padding"].get())
+        except ValueError:
+            messagebox.showerror("Invalid input", "Start and padding must be integers.")
+            return
+
+        cfg = {
+            "tracks":         selected,
+            "custom_names":   [r["custom_name"] for r in selected_rows],
+            "prefix":         self.vars["prefix"].get().strip(),
+            "suffix":         self.vars["suffix"].get().strip(),
+            "start":          start,
+            "padding":        padding,
+            "number_first":   self.number_first.get(),
+            "output_folder":  self.output_folder.get(),
+            "app":            self._app,   # passed through so bounce_fn needs no closure
+            "all_tracks":     self.all_tracks,  # full visible list for home_to_top sizing
+            "deduplicate_names": self.deduplicate_names.get(),
+        }
+        if self._bounce_fn:
+            self._begin_bounce(cfg)
+        else:
+            self.result = cfg
+            self.root.destroy()
+
+    def _begin_bounce(self, cfg):
+        self.stop_event.clear()
+        self._start_btn.pack_forget()
+        self._cancel_btn.config(state="disabled")
+        self._stop_btn.pack(side="left", padx=4)
+
+        def _run():
+            completed, errors = self._bounce_fn(cfg, self.stop_event)
+            stopped = self.stop_event.is_set()
+            self.root.after(0, lambda: self._on_bounce_done(stopped, completed, errors))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _request_stop(self):
+        self.stop_event.set()
+        self._stop_btn.config(state="disabled", text="⏹  Stopping…")
+
+    def _on_bounce_done(self, stopped: bool, completed: int, errors: list):
+        self._stop_btn.pack_forget()
+        self._stop_btn.config(state="normal", text="⏹  Stop")
+        self._cancel_btn.config(state="normal")
+        self._start_btn.pack(side="left", padx=4)
+        if not stopped:
+            self.root.destroy()
