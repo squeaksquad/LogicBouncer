@@ -126,12 +126,12 @@ app = BUNDLE(
     name="LogicBouncer.app",
     icon="AppIcon.icns",          # copy your .icns here before building
     bundle_identifier="com.bryandimaio.logicbouncer",
-    version="1.3.1",
+    version="1.4.0",
     info_plist={
         "CFBundleName":              "Logic Bouncer",
         "CFBundleDisplayName":       "Logic Bouncer",
-        "CFBundleShortVersionString": "1.3.1",
-        "CFBundleVersion":           "1.3.1",
+        "CFBundleShortVersionString": "1.4.0",
+        "CFBundleVersion":           "1.4.0",
         "NSHighResolutionCapable":   True,
         "LSMinimumSystemVersion":    "12.0",
         "CFProcessPath":             "@executable_path/../MacOS/LogicBouncer",

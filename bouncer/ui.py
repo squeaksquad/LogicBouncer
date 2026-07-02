@@ -101,6 +101,59 @@ class RoundButton(tk.Canvas):
     config = configure
 
 
+class CardRow(tk.Canvas):
+    """Rounded card background for a track row.
+
+    Tk frames can't have rounded corners, so the card is a rounded rect on a
+    canvas hosting a content frame. The frame is inset horizontally by the
+    corner radius so its square corners never cover the canvas rounding.
+    """
+
+    RADIUS = 9
+
+    def __init__(self, parent, ui, **kw):
+        self._ui = ui
+        self._bg = ui.c_panel
+        super().__init__(parent, bg=parent.cget("bg"),
+                         highlightthickness=0, bd=0, height=10, **kw)
+        self.content = tk.Frame(self, bg=self._bg)
+        self._win = self.create_window(self.RADIUS, 0, window=self.content,
+                                       anchor="nw")
+        self.content.bind("<Configure>", self._fit)
+        self.bind("<Configure>", self._redraw)
+
+    def _fit(self, _event=None):
+        h = self.content.winfo_reqheight()
+        if int(self["height"]) != h:
+            self.configure(height=h)
+        self._redraw()
+
+    def _redraw(self, _event=None):
+        w = self.winfo_width()
+        h = self.content.winfo_reqheight()
+        r = self.RADIUS
+        self.delete("bg")
+        _round_rect(self, 0, 0, max(w - 1, 2 * r), max(h - 1, 2 * r), r,
+                    fill=self._bg, outline=self._bg, tags="bg")
+        self.tag_lower("bg")
+        self.itemconfigure(self._win, width=max(w - 2 * r, 1))
+
+    def set_bg(self, color):
+        """Recolor the card and everything on it (hover highlight)."""
+        self._bg = color
+        self.itemconfigure("bg", fill=color, outline=color)
+
+        def paint(widget):
+            if not isinstance(widget, tk.Entry):
+                try:
+                    widget.configure(bg=color)
+                except tk.TclError:
+                    pass
+            for child in widget.winfo_children():
+                paint(child)
+        paint(self.content)
+
+
 class BouncerUI:
     """
     Single-window UI that starts in a loading state and transitions in-place
@@ -136,7 +189,9 @@ class BouncerUI:
         self.root.update_idletasks()
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        w, h = 500, 680
+        w = 500
+        # Prefer a taller window when the screen has room for it
+        h = max(680, min(800, sh - 140))
         self.root.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
         self.root.minsize(500, 520)
 
@@ -152,14 +207,14 @@ class BouncerUI:
         The window is dark regardless of system appearance — like Logic."""
         root = self.root
 
-        self.c_bg        = "#141416"  # window
-        self.c_card      = "#1c1c1f"  # panels (track list, loading pane)
-        self.c_panel     = "#242428"  # row cards, secondary buttons
-        self.c_hover     = "#2e2e33"  # hovered rows/buttons
-        self.c_field     = "#1f1f23"  # entry fields
-        self.c_border    = "#333338"  # hairline borders
+        self.c_bg        = "#19191c"  # window
+        self.c_card      = "#222226"  # panels (track list, loading pane)
+        self.c_panel     = "#2b2b30"  # row cards, secondary buttons
+        self.c_hover     = "#35353b"  # hovered rows/buttons
+        self.c_field     = "#26262b"  # entry fields
+        self.c_border    = "#3a3a41"  # hairline borders
         self.c_text      = "#ececf1"
-        self.c_muted     = "#96969e"
+        self.c_muted     = "#a0a0a8"
         self.c_accent    = "#3d7bfd"
         self.c_accent_hi = "#5a90ff"
         self.c_error     = "#e5594f"
@@ -171,6 +226,7 @@ class BouncerUI:
         self.f_small   = (family, 11)
         self.f_small_i = (family, 11, "italic")
         self.f_sec     = (family, 11, "bold")
+        self.f_btn     = (family, 12)
         self.f_mono    = ("Menlo", 11)
 
         root.configure(bg=self.c_bg)
@@ -231,15 +287,7 @@ class BouncerUI:
         return wrap, hdr, body
 
     def _paint_row(self, row, bg):
-        def paint(w):
-            if not isinstance(w, tk.Entry):
-                try:
-                    w.configure(bg=bg)
-                except tk.TclError:
-                    pass
-            for c in w.winfo_children():
-                paint(c)
-        paint(row["frame"])
+        row["frame"].set_bg(bg)
 
     def _set_hover(self, row):
         if self._hover_row is row:
@@ -260,11 +308,11 @@ class BouncerUI:
         header = tk.Frame(root, bg=self.c_bg)
         header.pack(fill="x", padx=16, pady=(14, 4))
         tk.Label(header, text="Logic Bouncer", font=self.f_title,
-                 fg=self.c_text, bg=self.c_bg, anchor="w").pack(fill="x")
+                 fg=self.c_text, bg=self.c_bg).pack(fill="x")
         tk.Label(header,
                  text="Check tracks to bounce — drag to reorder, double-click to rename",
-                 fg=self.c_muted, bg=self.c_bg, font=self.f_small,
-                 anchor="w").pack(fill="x")
+                 fg=self.c_muted, bg=self.c_bg,
+                 font=self.f_small).pack(fill="x")
 
         # ── Pack order determines resize priority.  Fixed sections are packed
         #    with side="bottom" first (bottommost first) so Tkinter reserves
@@ -405,10 +453,12 @@ class BouncerUI:
             lambda *_: _truncate_label(folder_label, self._folder_display.get()),
         )
 
-        # 3. Filter button rows (top, fixed)
+        # 3. Filter button rows (top, fixed, centered)
         # Row 1: selection filters (load-gated)
-        fb1 = tk.Frame(root, bg=self.c_bg)
-        fb1.pack(fill="x", padx=14, pady=(4, 0))
+        fb1_outer = tk.Frame(root, bg=self.c_bg)
+        fb1_outer.pack(fill="x", padx=14, pady=(6, 0))
+        fb1 = tk.Frame(fb1_outer, bg=self.c_bg)
+        fb1.pack()  # no fill → centred within the window
         for txt, cmd in [
             ("All",               lambda: [r["var"].set(True)  for r in self.rows]),
             ("None",              lambda: [r["var"].set(False) for r in self.rows]),
@@ -416,23 +466,29 @@ class BouncerUI:
             ("Smart select",      self._smart_select),
         ]:
             btn = RoundButton(fb1, text=txt, command=cmd, ui=self,
-                              padx=11, pady=4, state="disabled")
-            btn.pack(side="left", padx=2, pady=2)
+                              font=self.f_btn, padx=14, pady=5,
+                              state="disabled")
+            btn.pack(side="left", padx=3, pady=2)
             self._load_gated.append(btn)
 
         # Row 2: project/utility buttons
-        fb2 = tk.Frame(root, bg=self.c_bg)
-        fb2.pack(fill="x", padx=14, pady=(0, 2))
+        fb2_outer = tk.Frame(root, bg=self.c_bg)
+        fb2_outer.pack(fill="x", padx=14, pady=(0, 2))
+        fb2 = tk.Frame(fb2_outer, bg=self.c_bg)
+        fb2.pack()  # no fill → centred within the window
         self._load_project_btn = RoundButton(fb2, text="Load Project",
                                              command=self._launch_logic,
-                                             ui=self, padx=11, pady=4)
-        self._load_project_btn.pack(side="left", padx=2, pady=2)
+                                             ui=self, font=self.f_btn,
+                                             padx=14, pady=5)
+        self._load_project_btn.pack(side="left", padx=3, pady=2)
         self._reload_btn = RoundButton(fb2, text="Reload", command=self._retry,
-                                       ui=self, padx=11, pady=4)
+                                       ui=self, font=self.f_btn,
+                                       padx=14, pady=5)
         # _reload_btn NOT packed until _on_load_success()
         self._clean_btn = RoundButton(fb2, text="Clean names",
                                       command=self._clean_names,
-                                      ui=self, padx=11, pady=4, state="disabled")
+                                      ui=self, font=self.f_btn,
+                                      padx=14, pady=5, state="disabled")
         # _clean_btn NOT packed until _on_load_success() so it sits right of Reload
         self._load_gated.append(self._clean_btn)
 
@@ -846,13 +902,15 @@ class BouncerUI:
 
     def _add_row(self, track: dict):
         kind  = track.get("kind", "track")
-        frame = tk.Frame(self.inner, bg=self.c_panel, cursor="fleur")
-        frame.pack(fill="x", padx=8, pady=3)
+        card = CardRow(self.inner, ui=self, cursor="fleur")
+        card.pack(fill="x", padx=8, pady=3)
+        frame = card.content
+        frame.configure(cursor="fleur")
 
         var = tk.BooleanVar(value=(kind == "track"))
         var.trace_add("write", lambda *_: self._update_preview())
         tk.Checkbutton(frame, variable=var, bg=self.c_panel).pack(
-            side="left", padx=(10, 0), pady=5)
+            side="left", padx=(4, 0), pady=5)
 
         name_frame = tk.Frame(frame, bg=self.c_panel, cursor="fleur")
         name_frame.pack(side="left", fill="x", expand=True, padx=(4, 0))
@@ -879,15 +937,15 @@ class BouncerUI:
 
         tk.Label(frame, text=f"{track['number']}",
                  fg=self.c_muted, bg=self.c_panel, font=self.f_mono,
-                 anchor="e", width=4).pack(side="right", padx=(4, 10), pady=5)
+                 anchor="e", width=4).pack(side="right", padx=(4, 4), pady=5)
 
         row = {
-            "var": var, "track": track, "frame": frame,
+            "var": var, "track": track, "frame": card,
             "name_label": name_label, "orig_label": orig_label,
             "name_entry": name_entry, "custom_name": "", "editing": False,
         }
         self.rows.append(row)
-        self._bind_drag(frame, row)
+        self._bind_drag(card, row)
 
         for w in [name_frame, name_label, orig_label]:
             w.bind("<Double-Button-1>", lambda e, r=row: self._start_name_edit(r))
@@ -902,7 +960,7 @@ class BouncerUI:
                                 -(e.delta // 120), "units"))
             for child in widget.winfo_children():
                 _bind_row(child)
-        _bind_row(frame)
+        _bind_row(card)
 
     # ── Drag-to-reorder ──────────────────────────────────────────────────────
 
