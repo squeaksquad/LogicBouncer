@@ -113,7 +113,7 @@ codesign --sign "$SIGN_ID" --timestamp "/tmp/$DMG_NAME.dmg"
 echo "=== Step 7: Notarize DMG ==="
 xcrun notarytool submit "/tmp/$DMG_NAME.dmg" \
     --keychain-profile "$NOTARY_PROFILE" \
-    --wait
+    --wait --timeout 15m
 
 echo "=== Step 8: Staple ==="
 xcrun stapler staple "/tmp/$DMG_NAME.dmg"
