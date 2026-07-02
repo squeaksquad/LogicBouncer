@@ -17,6 +17,90 @@ from .bounce import build_filename
 from .logic import get_project_bounces_folder, get_folder_states
 
 
+def _round_rect(canvas, x1, y1, x2, y2, r, **kw):
+    """Draw a rounded rectangle as a smoothed polygon."""
+    pts = [
+        x1 + r, y1,  x2 - r, y1,  x2, y1,  x2, y1 + r,
+        x2, y2 - r,  x2, y2,  x2 - r, y2,  x1 + r, y2,
+        x1, y2,  x1, y2 - r,  x1, y1 + r,  x1, y1,
+    ]
+    return canvas.create_polygon(pts, smooth=True, **kw)
+
+
+class RoundButton(tk.Canvas):
+    """Flat rounded button drawn on a Canvas.
+
+    Native tk.Buttons cannot be themed on macOS (they render as white aqua
+    chips) and clash with the dark palette. Supports config(state=..., text=...)
+    so it can stand in for tk.Button in the load-gating and bounce-run code.
+    kind: "primary" (accent fill) or "secondary" (card fill + hairline border).
+    """
+
+    def __init__(self, parent, text="", command=None, kind="secondary",
+                 ui=None, font=None, padx=14, pady=6, state="normal"):
+        self._ui      = ui
+        self._command = command
+        self._kind    = kind
+        self._state   = state
+        self._text    = text
+        self._font    = font or ui.f_small
+        self._padx    = padx
+        self._pady    = pady
+        self._w_ = self._h_ = 0
+        super().__init__(parent, bg=parent.cget("bg"),
+                         highlightthickness=0, bd=0, cursor="pointinghand")
+        self._draw(hover=False)
+        self.bind("<Enter>", lambda e: self._state == "normal" and self._draw(True))
+        self.bind("<Leave>", lambda e: self._draw(False))
+        self.bind("<Button-1>", self._on_click)
+
+    def _draw(self, hover):
+        f = tkfont.Font(font=self._font)
+        w = f.measure(self._text) + 2 * self._padx
+        h = f.metrics("linespace") + 2 * self._pady
+        if (w, h) != (self._w_, self._h_):
+            self._w_, self._h_ = w, h
+            super().configure(width=w, height=h)
+        self.delete("all")
+        ui = self._ui
+        disabled = self._state == "disabled"
+        if self._kind == "primary":
+            fill = ui.c_panel if disabled else (
+                ui.c_accent_hi if hover else ui.c_accent)
+            outline = fill
+            fg = ui.c_muted if disabled else "#ffffff"
+        else:
+            fill = ui.c_hover if (hover and not disabled) else ui.c_panel
+            outline = ui.c_border
+            fg = ui.c_muted if disabled else ui.c_text
+        _round_rect(self, 1, 1, w - 2, h - 2, 9, fill=fill, outline=outline)
+        self.create_text(w // 2, h // 2, text=self._text,
+                         font=self._font, fill=fg)
+
+    def _on_click(self, _event):
+        if self._state != "disabled" and self._command:
+            self._command()
+
+    def configure(self, cnf=None, **kw):
+        if cnf:
+            kw.update(cnf)
+        redraw = False
+        if "state" in kw:
+            self._state = kw.pop("state")
+            redraw = True
+        if "text" in kw:
+            self._text = kw.pop("text")
+            redraw = True
+        if "command" in kw:
+            self._command = kw.pop("command")
+        if kw:
+            super().configure(**kw)
+        if redraw:
+            self._draw(False)
+
+    config = configure
+
+
 class BouncerUI:
     """
     Single-window UI that starts in a loading state and transitions in-place
@@ -64,28 +148,24 @@ class BouncerUI:
     # ── Style ────────────────────────────────────────────────────────────────
 
     def _init_style(self):
-        """Palette and fonts. Semantic macOS colors adapt to light/dark mode;
-        hex fallbacks cover Tk builds that lack them."""
+        """Fixed dark palette (pro-audio style), fonts, and ttk styling.
+        The window is dark regardless of system appearance — like Logic."""
         root = self.root
 
-        def color(name, fallback):
-            try:
-                root.winfo_rgb(name)
-                return name
-            except tk.TclError:
-                return fallback
-
-        self.c_bg     = color("systemWindowBackgroundColor",       "#ececec")
-        self.c_panel  = color("systemTextBackgroundColor",         "#ffffff")
-        self.c_text   = color("systemTextColor",                   "#1d1d1f")
-        self.c_muted  = color("systemSecondaryLabelColor",         "#6e6e73")
-        self.c_sep    = color("systemSeparatorColor",              "#d2d2d7")
-        self.c_accent = color("systemControlAccentColor",          "#0a60ff")
-        self.c_hover  = color("systemSelectedTextBackgroundColor", "#dce8f8")
-        self.c_error  = color("systemRedColor",                    "#c23b3b")
+        self.c_bg        = "#141416"  # window
+        self.c_card      = "#1c1c1f"  # panels (track list, loading pane)
+        self.c_panel     = "#242428"  # row cards, secondary buttons
+        self.c_hover     = "#2e2e33"  # hovered rows/buttons
+        self.c_field     = "#1f1f23"  # entry fields
+        self.c_border    = "#333338"  # hairline borders
+        self.c_text      = "#ececf1"
+        self.c_muted     = "#96969e"
+        self.c_accent    = "#3d7bfd"
+        self.c_accent_hi = "#5a90ff"
+        self.c_error     = "#e5594f"
 
         family = tkfont.nametofont("TkDefaultFont").actual("family")
-        self.f_title   = (family, 16, "bold")
+        self.f_title   = (family, 17, "bold")
         self.f_body    = (family, 13)
         self.f_bold    = (family, 13, "bold")
         self.f_small   = (family, 11)
@@ -94,7 +174,50 @@ class BouncerUI:
         self.f_mono    = ("Menlo", 11)
 
         root.configure(bg=self.c_bg)
+        self._dark_titlebar(root)
+
+        # Style the only ttk widgets (scrollbar, progressbar) to match — the
+        # aqua theme ignores color options, so switch to clam first.
+        try:
+            style = ttk.Style(root)
+            style.theme_use("clam")
+            style.configure(
+                "Vertical.TScrollbar",
+                background=self.c_hover, troughcolor=self.c_card,
+                bordercolor=self.c_card, arrowcolor=self.c_muted,
+                relief="flat",
+            )
+            style.map("Vertical.TScrollbar",
+                      background=[("active", self.c_border)])
+            style.configure(
+                "Horizontal.TProgressbar",
+                background=self.c_accent, troughcolor=self.c_panel,
+                bordercolor=self.c_card,
+                lightcolor=self.c_accent, darkcolor=self.c_accent,
+            )
+        except tk.TclError:
+            pass
+
+        # Shared styling for tk.Entry fields
+        self._entry_kw = dict(
+            bg=self.c_field, fg=self.c_text, insertbackground=self.c_text,
+            relief="flat", bd=0, highlightthickness=1,
+            highlightbackground=self.c_border, highlightcolor=self.c_accent,
+            selectbackground=self.c_accent, selectforeground="#ffffff",
+        )
+
         self._hover_row = None
+
+    def _dark_titlebar(self, window):
+        """Force the dark titlebar/native-control appearance on a window so
+        it matches the palette even when the system is in light mode."""
+        for appearance in ("darkaqua", "darkAqua"):
+            try:
+                self.root.tk.call("::tk::unsupported::MacWindowStyle",
+                                  "appearance", window._w, appearance)
+                return
+            except tk.TclError:
+                continue
 
     def _section(self, parent, title):
         """A titled section: small muted header over a plain content frame.
@@ -152,15 +275,18 @@ class BouncerUI:
         # 1. Action buttons — very bottom, primary button on the right
         bf = tk.Frame(root, bg=self.c_bg)
         bf.pack(side="bottom", fill="x", padx=16, pady=(4, 14))
-        self._start_btn = tk.Button(bf, text="Start Bouncing", default="active",
-                                    command=self._confirm, state="disabled")
+        self._start_btn = RoundButton(bf, text="Start Bouncing", kind="primary",
+                                      ui=self, font=self.f_body, padx=18, pady=7,
+                                      command=self._confirm, state="disabled")
         self._start_btn.pack(side="right")
         self._load_gated.append(self._start_btn)
-        self._cancel_btn = tk.Button(bf, text="Cancel",
-                                     command=self.root.destroy)
+        self._cancel_btn = RoundButton(bf, text="Cancel", ui=self,
+                                       font=self.f_body, padx=16, pady=7,
+                                       command=self.root.destroy)
         self._cancel_btn.pack(side="right", padx=(0, 8))
-        self._stop_btn = tk.Button(bf, text="Stop",
-                                   command=self._request_stop)
+        self._stop_btn = RoundButton(bf, text="Stop", kind="primary", ui=self,
+                                     font=self.f_body, padx=18, pady=7,
+                                     command=self._request_stop)
         # _stop_btn starts unpacked; swapped in during a bounce run
 
         root.bind("<Return>", lambda e: self._confirm())
@@ -192,8 +318,10 @@ class BouncerUI:
             )
             v = tk.StringVar(value=default)
             self.vars[key] = v
-            tk.Entry(nf, textvariable=v, width=10, font=self.f_body).grid(
-                row=row, column=col + 1, sticky="ew", pady=2, padx=(0, 10)
+            tk.Entry(nf, textvariable=v, width=10, font=self.f_body,
+                     **self._entry_kw).grid(
+                row=row, column=col + 1, sticky="ew", pady=3, padx=(0, 10),
+                ipady=3,
             )
 
         self.number_first = tk.BooleanVar(value=True)
@@ -243,7 +371,8 @@ class BouncerUI:
                 self._folder_display.set(path)
                 folder_label.config(fg=self.c_text)
 
-        tk.Button(folder_row, text="Browse…", command=_browse).pack(side="right")
+        RoundButton(folder_row, text="Browse…", command=_browse,
+                    ui=self, padx=11, pady=4).pack(side="right")
 
         folder_label = tk.Label(
             folder_row,
@@ -286,24 +415,24 @@ class BouncerUI:
             ("Child tracks only", self._select_children_only),
             ("Smart select",      self._smart_select),
         ]:
-            btn = tk.Button(fb1, text=txt, command=cmd, font=self.f_small,
-                            state="disabled")
+            btn = RoundButton(fb1, text=txt, command=cmd, ui=self,
+                              padx=11, pady=4, state="disabled")
             btn.pack(side="left", padx=2, pady=2)
             self._load_gated.append(btn)
 
         # Row 2: project/utility buttons
         fb2 = tk.Frame(root, bg=self.c_bg)
         fb2.pack(fill="x", padx=14, pady=(0, 2))
-        self._load_project_btn = tk.Button(fb2, text="Load Project",
-                                           command=self._launch_logic,
-                                           font=self.f_small)
+        self._load_project_btn = RoundButton(fb2, text="Load Project",
+                                             command=self._launch_logic,
+                                             ui=self, padx=11, pady=4)
         self._load_project_btn.pack(side="left", padx=2, pady=2)
-        self._reload_btn = tk.Button(fb2, text="Reload", command=self._retry,
-                                     font=self.f_small)
+        self._reload_btn = RoundButton(fb2, text="Reload", command=self._retry,
+                                       ui=self, padx=11, pady=4)
         # _reload_btn NOT packed until _on_load_success()
-        self._clean_btn = tk.Button(fb2, text="Clean names",
-                                    command=self._clean_names,
-                                    font=self.f_small, state="disabled")
+        self._clean_btn = RoundButton(fb2, text="Clean names",
+                                      command=self._clean_names,
+                                      ui=self, padx=11, pady=4, state="disabled")
         # _clean_btn NOT packed until _on_load_success() so it sits right of Reload
         self._load_gated.append(self._clean_btn)
 
@@ -313,23 +442,23 @@ class BouncerUI:
         self._tracks_header = tk.Label(tf_wrap, text="Tracks", font=self.f_sec,
                                        fg=self.c_muted, bg=self.c_bg, anchor="w")
         self._tracks_header.pack(fill="x")
-        lf = tk.Frame(tf_wrap, bg=self.c_panel, highlightthickness=1,
-                      highlightbackground=self.c_sep)
+        lf = tk.Frame(tf_wrap, bg=self.c_card, highlightthickness=1,
+                      highlightbackground=self.c_border)
         lf.pack(fill="both", expand=True, pady=(3, 0))
 
         # ── Loading / error pane ─────────────────────────────────────────────
         # Visible until _on_load_success(); hidden and replaced by the canvas.
-        self._load_pane = tk.Frame(lf, bg=self.c_panel)
+        self._load_pane = tk.Frame(lf, bg=self.c_card)
         self._load_pane.pack(fill="both", expand=True)
 
         # pack(expand=True) without fill centres _center in its parent
-        _center = tk.Frame(self._load_pane, bg=self.c_panel)
+        _center = tk.Frame(self._load_pane, bg=self.c_card)
         _center.pack(expand=True)
 
         self._load_status_var = tk.StringVar(value="Connecting to Logic Pro…")
         self._load_status_lbl = tk.Label(
             _center, textvariable=self._load_status_var,
-            font=self.f_body, fg=self.c_muted, bg=self.c_panel,
+            font=self.f_body, fg=self.c_muted, bg=self.c_card,
             wraplength=400, justify="center",
         )
         self._load_status_lbl.pack()
@@ -338,18 +467,20 @@ class BouncerUI:
         self._load_bar.pack(pady=(8, 0))
 
         # Retry / Launch buttons live here but are not packed until _on_load_error()
-        self._retry_btn = tk.Button(_center, text="Retry", width=14,
-                                    command=self._retry)
-        self._launch_btn = tk.Button(_center, text="Launch Logic Pro", width=18,
-                                     command=self._launch_logic)
+        self._retry_btn = RoundButton(_center, text="Retry", ui=self,
+                                      font=self.f_body, padx=24, pady=6,
+                                      command=self._retry)
+        self._launch_btn = RoundButton(_center, text="Launch Logic Pro", ui=self,
+                                       font=self.f_body, padx=18, pady=6,
+                                       command=self._launch_logic)
 
         # ── Track canvas / scrollbar ─────────────────────────────────────────
         # Created now for early event-binding; NOT packed until _on_load_success().
         self._track_canvas = tk.Canvas(lf, borderwidth=0, highlightthickness=0,
-                                       bg=self.c_panel)
+                                       bg=self.c_card)
         self._track_sb = ttk.Scrollbar(lf, orient="vertical",
                                        command=self._track_canvas.yview)
-        self.inner = tk.Frame(self._track_canvas, bg=self.c_panel)
+        self.inner = tk.Frame(self._track_canvas, bg=self.c_card)
         self.inner.bind(
             "<Configure>",
             lambda e: self._track_canvas.configure(
@@ -635,30 +766,36 @@ class BouncerUI:
         dlg.resizable(True, True)
         dlg.transient(self.root)
         dlg.minsize(400, 300)
+        dlg.configure(bg=self.c_bg)
+        self._dark_titlebar(dlg)
 
         # Header — packed first so it sits at the top
         tk.Label(
             dlg,
             text=f"{len(changes)} name(s) will be updated:",
-            font=self.f_bold,
+            font=self.f_bold, fg=self.c_text, bg=self.c_bg,
         ).pack(pady=(12, 4), padx=12, anchor="w")
 
         # Buttons — packed with side="bottom" BEFORE the list so Tkinter
         # reserves their space first; the list then fills the remainder.
-        bf = tk.Frame(dlg)
+        bf = tk.Frame(dlg, bg=self.c_bg)
         bf.pack(side="bottom", pady=(0, 12))
-        tk.Button(bf, text="Cancel", width=8, command=dlg.destroy).pack(side="left", padx=4)
-        tk.Button(
-            bf, text="Apply", width=8, default="active",
+        RoundButton(bf, text="Cancel", ui=self, font=self.f_body,
+                    padx=16, pady=6, command=dlg.destroy).pack(side="left", padx=4)
+        RoundButton(
+            bf, text="Apply", kind="primary", ui=self, font=self.f_body,
+            padx=20, pady=6,
             command=lambda: self._apply_clean(changes, dlg),
         ).pack(side="left", padx=4)
 
         # Scrollable preview list — fills remaining space above the buttons
-        list_frame = tk.Frame(dlg)
-        list_frame.pack(fill="both", expand=True, padx=12, pady=(0, 8))
-        canvas = tk.Canvas(list_frame, borderwidth=0, highlightthickness=0)
+        list_frame = tk.Frame(dlg, bg=self.c_card, highlightthickness=1,
+                              highlightbackground=self.c_border)
+        list_frame.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        canvas = tk.Canvas(list_frame, borderwidth=0, highlightthickness=0,
+                           bg=self.c_card)
         sb = ttk.Scrollbar(list_frame, orient="vertical", command=canvas.yview)
-        inner = tk.Frame(canvas)
+        inner = tk.Frame(canvas, bg=self.c_card)
         inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.create_window((0, 0), window=inner, anchor="nw")
         canvas.configure(yscrollcommand=sb.set)
@@ -667,12 +804,14 @@ class BouncerUI:
 
         for _row, cleaned in changes:
             original = _row["track"]["name"]
-            line = tk.Frame(inner)
-            line.pack(fill="x", pady=1)
-            tk.Label(line, text=original, fg=self.c_muted, anchor="w").pack(side="left")
-            tk.Label(line, text=" → ", fg=self.c_muted).pack(side="left")
-            tk.Label(line, text=cleaned, anchor="w",
-                     font=self.f_bold).pack(side="left")
+            line = tk.Frame(inner, bg=self.c_card)
+            line.pack(fill="x", pady=1, padx=8)
+            tk.Label(line, text=original, fg=self.c_muted, bg=self.c_card,
+                     anchor="w").pack(side="left")
+            tk.Label(line, text=" → ", fg=self.c_muted,
+                     bg=self.c_card).pack(side="left")
+            tk.Label(line, text=cleaned, anchor="w", fg=self.c_text,
+                     bg=self.c_card, font=self.f_bold).pack(side="left")
 
         # Bind scroll on the canvas and every widget inside it so events that
         # land on labels are forwarded to the canvas rather than ignored.
@@ -708,12 +847,12 @@ class BouncerUI:
     def _add_row(self, track: dict):
         kind  = track.get("kind", "track")
         frame = tk.Frame(self.inner, bg=self.c_panel, cursor="fleur")
-        frame.pack(fill="x")
+        frame.pack(fill="x", padx=8, pady=3)
 
         var = tk.BooleanVar(value=(kind == "track"))
         var.trace_add("write", lambda *_: self._update_preview())
         tk.Checkbutton(frame, variable=var, bg=self.c_panel).pack(
-            side="left", padx=(8, 0), pady=3)
+            side="left", padx=(10, 0), pady=5)
 
         name_frame = tk.Frame(frame, bg=self.c_panel, cursor="fleur")
         name_frame.pack(side="left", fill="x", expand=True, padx=(4, 0))
@@ -728,7 +867,7 @@ class BouncerUI:
             font=self.f_small_i, anchor="w", cursor="fleur",
         )
         # orig_label and name_entry start unpacked; shown only when relevant
-        name_entry = tk.Entry(name_frame, font=self.f_body)
+        name_entry = tk.Entry(name_frame, font=self.f_body, **self._entry_kw)
 
         if kind != "track":
             tk.Label(
@@ -740,7 +879,7 @@ class BouncerUI:
 
         tk.Label(frame, text=f"{track['number']}",
                  fg=self.c_muted, bg=self.c_panel, font=self.f_mono,
-                 anchor="e", width=4).pack(side="right", padx=(4, 8), pady=3)
+                 anchor="e", width=4).pack(side="right", padx=(4, 10), pady=5)
 
         row = {
             "var": var, "track": track, "frame": frame,
@@ -800,7 +939,7 @@ class BouncerUI:
         for r in self.rows:
             r["frame"].pack_forget()
         for r in self.rows:
-            r["frame"].pack(fill="x")
+            r["frame"].pack(fill="x", padx=8, pady=3)
 
     # ── Inline name editing ──────────────────────────────────────────────────
 

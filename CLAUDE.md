@@ -28,7 +28,7 @@ Four modules with no circular dependencies:
 
 - **`bouncer/bounce.py`** — Bounce dialog orchestration and filename generation. Triggers bounce via the File ▸ Bounce menu item (AX press; Cmd+B keystroke fallback — a raw keystroke runs whatever the user's key commands bind it to), verifies the options dialog is Bounce-titled before clicking OK, enters filenames via AppleScript with an AXValue readback/fallback, auto-confirms the file-replace sheet, and waits for both the save panel and the bounce progress window to close. Filename builder supports prefix/suffix/number/padding options and sanitizes track names.
 
-- **`bouncer/ui.py`** — Tkinter GUI (480×580px). Presents checkboxes for track selection with drag-to-reorder, filter buttons (All/None/Child tracks only), naming configuration fields, and a live filename preview. Returns a dict `{tracks, prefix, suffix, start, padding, number_first}` or `None` if cancelled.
+- **`bouncer/ui.py`** — Tkinter GUI (500×680px, fixed dark theme with a forced dark titlebar; native tk.Buttons are replaced by the custom canvas-drawn `RoundButton` because aqua buttons can't be themed). Presents checkboxes for track selection with drag-to-reorder and hover highlight, filter buttons (All/None/Child tracks only/Smart select), naming configuration fields, and a live filename preview. Returns a dict `{tracks, prefix, suffix, start, padding, number_first, …}` or `None` if cancelled.
 
 **`main.py`** orchestrates the workflow: connect → read tracks (before activating Logic, to avoid stale AX elements) → show UI → loop: solo, bounce, wait, unsolo → report errors.
 
