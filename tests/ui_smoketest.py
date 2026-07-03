@@ -75,6 +75,18 @@ def patched_init(self, loader_fn, bounce_fn=None):
                   not r_esc["editing"] and r_esc["custom_name"] == ""
                   and r_esc["name_label"].cget("text") == orig_name)
 
+            # double-click ordering: Button-1 fires alongside Double-Button-1
+            # on the same press, but a click on the row's own edit-trigger
+            # widgets must not cancel the edit it just started
+            r_dbl = self.rows[3]
+            self._start_name_edit(r_dbl)
+            self._click_outside_edit(types.SimpleNamespace(widget=r_dbl["name_label"]))
+            check("double-click on own label doesn't cancel edit",
+                  r_dbl["editing"])
+            self._click_outside_edit(types.SimpleNamespace(widget=self.root))
+            check("click outside still cancels after double-click fix",
+                  not r_dbl["editing"])
+
             # Esc no longer quits the app
             check("no global Esc binding", not self.root.bind("<Escape>"))
 

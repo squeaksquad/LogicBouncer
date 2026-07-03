@@ -13,7 +13,7 @@ TEAM_ID="H674XZA5GP"
 SIGN_ID="4DBF22E41C477DA43E4CB4B3E48688C291AD0D0B"
 NOTARY_PROFILE="rew2mio-notary"
 APP_NAME="LogicBouncer"
-DMG_NAME="LogicBouncer-1.4.0"
+DMG_NAME="LogicBouncer-1.4.1"
 
 echo "=== Step 1: Clean previous build ==="
 rm -rf build dist

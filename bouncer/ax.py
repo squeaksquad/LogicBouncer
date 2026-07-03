@@ -87,10 +87,37 @@ def ax_find_all(el, role=None, desc=None, desc_exact=None, title=None,
     return results
 
 
-def ax_find_first(el, **kwargs):
-    """Return the first matching element, or None."""
-    results = ax_find_all(el, **kwargs)
-    return results[0] if results else None
+def ax_find_first(el, role=None, desc=None, desc_exact=None, title=None,
+                   identifier=None, max_depth=10, _depth=0):
+    """Return the first matching element, or None. True early-exit search —
+    does not walk the rest of the tree once a match is found."""
+    if _depth > max_depth:
+        return None
+
+    el_role  = ax_get(el, "AXRole") or ""
+    el_desc  = ax_get(el, "AXDescription") or ""
+    el_title = ax_get(el, "AXTitle") or ""
+    el_id    = ax_get(el, "AXIdentifier") or ""
+
+    match = True
+    if role       and el_role  != role:         match = False
+    if desc       and desc      not in el_desc: match = False
+    if desc_exact and el_desc  != desc_exact:   match = False
+    if title      and el_title != title:        match = False
+    if identifier and el_id    != identifier:   match = False
+
+    if match and any([role, desc, desc_exact, title, identifier]):
+        return el
+
+    for child in ax_get(el, "AXChildren") or []:
+        result = ax_find_first(
+            child, role=role, desc=desc, desc_exact=desc_exact,
+            title=title, identifier=identifier,
+            max_depth=max_depth, _depth=_depth + 1,
+        )
+        if result is not None:
+            return result
+    return None
 
 
 def ax_walk(el, predicate, max_depth=15, _depth=0):

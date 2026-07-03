@@ -871,6 +871,7 @@ class BouncerUI:
         """Dialog for Logic's bounce-dialog options. 'Keep current' (the
         default) means the option is left exactly as Logic last used it."""
         dlg = tk.Toplevel(self.root)
+        dlg.withdraw()
         dlg.title("Bounce Settings")
         dlg.configure(bg=self.c_bg)
         dlg.transient(self.root)
@@ -917,6 +918,7 @@ class BouncerUI:
         w, h = dlg.winfo_reqwidth(), dlg.winfo_reqheight()
         sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
         dlg.geometry(f"+{(sw - w) // 2}+{(sh - h) // 2}")
+        dlg.deiconify()
         dlg.grab_set()
 
     # ── Clean names ──────────────────────────────────────────────────────────
@@ -952,6 +954,7 @@ class BouncerUI:
 
     def _show_clean_preview(self, changes: list):
         dlg = tk.Toplevel(self.root)
+        dlg.withdraw()
         dlg.title("Clean Names — Preview")
         dlg.resizable(True, True)
         dlg.transient(self.root)
@@ -1020,6 +1023,7 @@ class BouncerUI:
         h = min(420, 80 + len(changes) * 22 + 60)
         sw, sh = dlg.winfo_screenwidth(), dlg.winfo_screenheight()
         dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+        dlg.deiconify()
         dlg.grab_set()
 
     def _apply_clean(self, changes: list, dlg: tk.Toplevel):
@@ -1158,7 +1162,11 @@ class BouncerUI:
         edit — only Return commits. (Bound on root: clicks on Labels/Canvas
         don't move focus in Tk, so FocusOut alone isn't enough.)"""
         for row in self.rows:
-            if row["editing"] and event.widget is not row["name_entry"]:
+            if not row["editing"]:
+                continue
+            own = (row["name_entry"], row["name_label"],
+                   row["orig_label"], row["name_entry"].master)
+            if event.widget not in own:
                 self._cancel_name_edit(row)
 
     def _commit_name_edit(self, row):

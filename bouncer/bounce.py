@@ -284,11 +284,13 @@ def enter_filename_and_bounce(app, filename: str, output_folder: str = "", timeo
     enter the filename, and click Bounce.
     Returns True on success.
     """
+    t0 = time.time()
     panel = _wait_for_window(app, identifier="save-panel", timeout=timeout)
     if panel is None:
         panel = _wait_for_window(app, title_contains="Bounce", timeout=5)
     if panel is None:
         return False
+    print(f"  [timing] save panel appeared: {time.time() - t0:.2f}s")
 
     if output_folder:
         safe_folder = output_folder.replace("\\", "\\\\").replace('"', '\\"')
@@ -303,11 +305,21 @@ def enter_filename_and_bounce(app, filename: str, output_folder: str = "", timeo
         """], capture_output=True)
         time.sleep(0.5)
 
-    name_field = ax_find_first(
-        panel, role="AXTextField", identifier="saveAsNameTextField"
-    )
+    # The save panel opens with the filename field already focused — try
+    # that direct path before falling back to a (now early-exit) tree walk.
+    t1 = time.time()
+    focused = ax_get(app, "AXFocusedUIElement")
+    if (focused is not None
+            and ax_get(focused, "AXRole") == "AXTextField"
+            and ax_get(focused, "AXIdentifier") == "saveAsNameTextField"):
+        name_field = focused
+    else:
+        name_field = ax_find_first(
+            panel, role="AXTextField", identifier="saveAsNameTextField"
+        )
     if name_field is None:
         return False
+    print(f"  [timing] found name field: {time.time() - t1:.2f}s")
 
     ax_press(name_field)
     time.sleep(0.2)
@@ -334,11 +346,15 @@ def enter_filename_and_bounce(app, filename: str, output_folder: str = "", timeo
             print(f"  WARNING: filename field reads {typed!r}, "
                   f"expected {filename!r} — continuing anyway.")
 
-    btn = ax_find_first(panel, role="AXButton", identifier="OKButton")
+    t2 = time.time()
+    btn = ax_get(panel, "AXDefaultButton")
+    if btn is None:
+        btn = ax_find_first(panel, role="AXButton", identifier="OKButton")
     if btn is None:
         btn = ax_find_first(panel, role="AXButton", title="Bounce")
     if btn is None:
         return False
+    print(f"  [timing] found bounce button: {time.time() - t2:.2f}s")
 
     ax_press(btn)
     time.sleep(BOUNCE_SETTLE)
@@ -351,10 +367,15 @@ def _confirm_replace(app, timeout=2.0) -> bool:
     the replacement so an existing file doesn't stall the whole run."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        for w in ax_get(app, "AXWindows") or []:
-            wid = ax_get(w, "AXIdentifier") or ""
-            if "save-panel" not in wid:
-                continue
+        save_panels = [
+            w for w in ax_get(app, "AXWindows") or []
+            if "save-panel" in (ax_get(w, "AXIdentifier") or "")
+        ]
+        if not save_panels:
+            # Bounce already closed the save panel — no replace sheet to
+            # confirm, so don't burn the rest of the timeout polling.
+            return False
+        for w in save_panels:
             for title in ("Replace", "Overwrite"):
                 btn = ax_find_first(w, role="AXButton", title=title, max_depth=5)
                 if btn is not None:

@@ -1,6 +1,10 @@
 # Next session plan
 
-## 0. REGRESSION — double-click rename is broken (P0)
+## 0. REGRESSION — double-click rename is broken (P0) — FIXED 2026-07-02
+
+Fixed in bouncer/ui.py's `_click_outside_edit`; verified by two new
+checks in tests/ui_smoketest.py (24 checks, all green). Details below
+kept for reference.
 
 Introduced in 536fc08 by the click-outside-cancels-edit feature.
 On a double-click, Tk fires BOTH `<Button-1>` (root bindtag →
@@ -32,7 +36,18 @@ the dialog appears, sample rate change applied correctly in Logic's
 bounce dialog. Two issues observed in that real-world run, plus tooling
 notes.
 
-## 1. Fix: ~20 s delay before clicking Bounce in the save panel (P1)
+## 1. Fix: ~20 s delay before clicking Bounce in the save panel (P1) — FIXED 2026-07-02
+
+Applied: `ax_find_first` in bouncer/ax.py is now a true early-exit
+search; `enter_filename_and_bounce` tries `AXFocusedUIElement` for the
+filename field and the panel's `AXDefaultButton` for the Bounce button
+before falling back to tree walks; `_confirm_replace` bails as soon as
+no save-panel window remains instead of polling the full timeout;
+timing prints added around each step. Not yet field-tested against a
+real bounce — Bryan noted the delay scales with folder size (small
+folders were already fast), consistent with the tree-walk diagnosis.
+
+Original description below for reference:
 
 Observed: after the bounce options dialog is confirmed, the save panel
 sits open ~20 s before the tool enters the filename / clicks Bounce.
@@ -59,12 +74,11 @@ Fixes, in order of value:
 - Add step timing prints (behind a DEBUG flag or always, they're cheap)
   so a slow step is diagnosable from the console next time.
 
-## 2. Fix: Bounce Settings dialog flashes top-left before centering (P2)
+## 2. Fix: Bounce Settings dialog flashes top-left before centering (P2) — FIXED 2026-07-02
 
-`_show_bounce_settings()` (and `_show_clean_preview()` has the same
-pattern) builds the Toplevel at Tk's default position, then centers it
-after `update_idletasks()`. Fix: `dlg.withdraw()` immediately after
-creating the Toplevel, compute+set geometry, then `dlg.deiconify()`.
+Both `_show_bounce_settings()` and `_show_clean_preview()` in
+bouncer/ui.py now call `dlg.withdraw()` right after creating the
+Toplevel and `dlg.deiconify()` right after setting geometry.
 
 ## 3. Verify after fixes, then rebuild as 1.4.1
 
