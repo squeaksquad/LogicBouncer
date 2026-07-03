@@ -1,5 +1,31 @@
 # Next session plan
 
+## 0. REGRESSION — double-click rename is broken (P0)
+
+Introduced in 536fc08 by the click-outside-cancels-edit feature.
+On a double-click, Tk fires BOTH `<Button-1>` (root bindtag →
+`_click_outside_edit`) and `<Double-Button-1>` (label → starts the
+edit) for the same press. The edit starts and is immediately cancelled
+by the root handler, because event.widget is the label, not the entry.
+
+Fix in `_click_outside_edit` (bouncer/ui.py): don't cancel when
+event.widget is one of the editing row's own edit-trigger widgets
+(name_frame / name_label / orig_label), e.g.:
+
+    for row in self.rows:
+        if not row["editing"]:
+            continue
+        own = (row["name_entry"], row["name_label"],
+               row["orig_label"], row["name_entry"].master)
+        if event.widget not in own:
+            self._cancel_name_edit(row)
+
+Then extend tests/ui_smoketest.py: simulate the double-click ordering
+(call `_start_name_edit(r)` then `_click_outside_edit(event with
+widget=r["name_label"])` → edit must still be active; with
+widget=self.root → must cancel). The existing "click outside cancels
+edit" check missed this because it never used a row-label widget.
+
 Status: v1.4.0 is built, notarized, installed to /Applications, and on
 ~/Desktop as LogicBouncer-1.4.0.dmg. Bounce Settings was field-tested:
 the dialog appears, sample rate change applied correctly in Logic's
@@ -40,7 +66,7 @@ pattern) builds the Toplevel at Tk's default position, then centers it
 after `update_idletasks()`. Fix: `dlg.withdraw()` immediately after
 creating the Toplevel, compute+set geometry, then `dlg.deiconify()`.
 
-## 3. Verify after fixes
+## 3. Verify after fixes, then rebuild as 1.4.1
 
 - Run `~/logic-bouncer-env/bin/python3 tests/ui_smoketest.py`
   (22 checks; keep it green, extend it for new behavior).
