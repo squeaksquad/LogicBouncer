@@ -21,6 +21,11 @@ VENV        = os.path.expanduser("~/logic-bouncer-env")
 PYTHON_VER  = "python3.12"
 SITE        = os.path.join(VENV, "lib", PYTHON_VER, "site-packages")
 
+# Single source of truth for the version: bouncer/__init__.py
+_ns = {}
+exec(open(os.path.join("bouncer", "__init__.py")).read(), _ns)
+VERSION = _ns["__version__"]
+
 # ---------------------------------------------------------------------------
 # Hidden imports — pyobjc frameworks register themselves dynamically
 # ---------------------------------------------------------------------------
@@ -41,6 +46,7 @@ hidden_imports = [
     "bouncer.logic",
     "bouncer.bounce",
     "bouncer.ui",
+    "bouncer.updates",
 ]
 
 # Collect all pyobjc submodules
@@ -126,12 +132,12 @@ app = BUNDLE(
     name="LogicBouncer.app",
     icon="AppIcon.icns",          # copy your .icns here before building
     bundle_identifier="com.bryandimaio.logicbouncer",
-    version="1.4.1",
+    version=VERSION,
     info_plist={
         "CFBundleName":              "Logic Bouncer",
         "CFBundleDisplayName":       "Logic Bouncer",
-        "CFBundleShortVersionString": "1.4.1",
-        "CFBundleVersion":           "1.4.1",
+        "CFBundleShortVersionString": VERSION,
+        "CFBundleVersion":           VERSION,
         "NSHighResolutionCapable":   True,
         "LSMinimumSystemVersion":    "12.0",
         "CFProcessPath":             "@executable_path/../MacOS/LogicBouncer",

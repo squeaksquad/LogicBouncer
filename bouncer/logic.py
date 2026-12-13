@@ -71,50 +71,64 @@ def _dump_track_children(item, label: str = "") -> None:
         print(f"  [{i}] role={role!r:30s} desc={desc!r:45s} title={title!r} value={value!r}")
 
 
-def _classify_track(item, track_desc: str = "") -> str:
+def _is_tracks_contents(el) -> bool:
+    return (
+        (ax_get(el, "AXRole") or "") == "AXGroup"
+        and (ax_get(el, "AXDescription") or "") == "Tracks contents"
+    )
+
+
+def _region_counts(window) -> dict:
+    """Map each track's AXDescription to the number of regions on it.
+
+    The Tracks contents area has one AXLayoutArea per track (same description
+    as the header item), whose AXLayoutItem children are the track's regions,
+    including ones scrolled out of view horizontally.
+    """
+    contents = ax_walk(window, _is_tracks_contents)
+    if contents is None:
+        return {}
+    counts = {}
+    for lane in ax_get(contents, "AXChildren") or []:
+        desc = ax_get(lane, "AXDescription") or ""
+        if desc:
+            counts[desc] = sum(
+                1 for c in ax_get(lane, "AXChildren") or [] if _is_layout_item(c)
+            )
+    return counts
+
+
+def _classify_track(item, region_count: Optional[int] = None) -> str:
     """Return 'folder', 'track', or 'aux' based on the item's children.
 
-    Logic hides the Record Enable button for frozen tracks, so we apply
-    additional checks before falling back to 'aux':
+    The header alone can't separate auxes from real tracks: Logic hides
+    Record Enable / Input Monitoring on audio tracks with no input assigned,
+    on instrument tracks in some setups, and on frozen tracks, leaving a
+    header identical to an aux's. Checks, in order:
 
     1. Folder:  AXDisclosureTriangle present.
-    2. Track:   Record Enable button present (normal, unfrozen audio/instrument).
-    3. Track:   A freeze indicator is present — AXCheckBox with desc "Freeze",
-                or any child whose description contains "freeze" (case-insensitive).
-                Frozen tracks hide Record Enable but keep the freeze button.
-    4. Track:   An AXButton whose description matches the full track label
-                (e.g. 'Track 21 \u201cAdlib 1\u201d').  Audio and frozen audio tracks
-                carry this instrument/input-routing button; aux/return tracks
-                typically do not.
-    5. Track:   AXCheckBox with desc "On/Off" is present, which appears on
-                audio and instrument tracks (active/mute state), but not on
-                aux/return tracks which use a different routing UI.
-    6. Aux:     None of the above matched.
+    2. Track:   Record Enable button present.
+    3. Track:   A freeze control is present (frozen tracks hide Record Enable).
+    4. Track:   Enable Flex checkbox present (audio tracks only).
+    5. Track:   The track has at least one region. Aux, bus and output
+                tracks can't hold regions.
+    6. Aux:     None of the above matched. An empty audio/instrument track
+                lands here too, which is harmless: it would bounce silence.
     """
     children = ax_get(item, "AXChildren") or []
     roles    = [ax_get(c, "AXRole") or ""        for c in children]
     descs    = [ax_get(c, "AXDescription") or "" for c in children]
 
-    # 1. Folder
     if "AXDisclosureTriangle" in roles:
         return "folder"
-
-    # 2. Normal (unfrozen) audio/instrument track
     if "Record Enable" in descs:
         return "track"
-
-    # 3. Freeze indicator — frozen tracks hide Record Enable but keep this
-    for d in descs:
-        if "freeze" in d.lower():
-            return "track"
-
-    # 4. Enable Flex checkbox — only present on audio/instrument tracks.
-    #    Aux returns and output tracks (Stereo Out) never expose this button,
-    #    even though they share On/Off and the track-name AXButton with real
-    #    tracks (making those two attributes unreliable as discriminators).
+    if any("freeze" in d.lower() for d in descs):
+        return "track"
     if "Enable Flex" in descs:
         return "track"
-
+    if region_count:
+        return "track"
     return "aux"
 
 
@@ -135,13 +149,14 @@ def get_tracks(app, debug: bool = False) -> list[dict]:
             continue
 
         items = ax_walk_collect(header, _is_layout_item, max_depth=3)
+        regions = _region_counts(w)
         tracks = []
         for item in items:
             desc = ax_get(item, "AXDescription") or ""
             m = TRACK_RE.match(desc)
             if not m:
                 continue
-            kind = _classify_track(item, track_desc=desc)
+            kind = _classify_track(item, region_count=regions.get(desc))
             if debug:
                 _dump_track_children(item, label=f"Track {m.group(1)} {m.group(2)!r} → {kind}")
             tracks.append({

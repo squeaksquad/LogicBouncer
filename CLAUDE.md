@@ -16,15 +16,15 @@ python3 main.py
 
 **Prerequisites:** Logic Pro must be running with a project open. The terminal or app must have Accessibility permissions (System Settings > Privacy & Security > Accessibility).
 
-No tests or build system exist.
+UI smoke tests: `python3 tests/ui_smoketest.py`. Release build: `bash build.sh` (see README).
 
 ## Architecture
 
-Four modules with no circular dependencies:
+Five modules with no circular dependencies (`bouncer/updates.py` checks GitHub Releases for a newer version via /usr/bin/curl; version lives in `bouncer/__init__.py`):
 
 - **`bouncer/ax.py`** — Pure macOS Accessibility API abstraction. Functions for attribute access (`ax_get`, `ax_press`), UI tree search (`ax_find_all`, `ax_find_first`, `ax_walk`), geometry (`ax_center`, `ax_origin`), and process lookup (`app_for_pid`, `find_pid`). Knows nothing about Logic Pro.
 
-- **`bouncer/logic.py`** — All Logic Pro UI knowledge. Connects to the Logic Pro process, reads tracks from the arrange window (classifying them as 'track', 'folder', or 'aux'), navigates the track list via arrow keys, and engages/clears solo (header Solo button via AX with verification; S key / Option+S as fallback). Delegates all raw AX calls to `ax.py`.
+- **`bouncer/logic.py`** — All Logic Pro UI knowledge. Connects to the Logic Pro process, reads tracks from the arrange window (classifying them as 'track', 'folder', or 'aux' — header controls first, then "has regions" since Logic hides R/I on tracks with no input), navigates the track list via arrow keys, and engages/clears solo (header Solo button via AX with verification; S key / Option+S as fallback). Delegates all raw AX calls to `ax.py`.
 
 - **`bouncer/bounce.py`** — Bounce dialog orchestration and filename generation. Triggers bounce via the File ▸ Bounce menu item (AX press; Cmd+B keystroke fallback — a raw keystroke runs whatever the user's key commands bind it to), verifies the options dialog is Bounce-titled before clicking OK, applies user-chosen bounce settings inside it (popups identified by their current value — the value spaces are disjoint; "Keep current" options are never touched), enters filenames via AppleScript with an AXValue readback/fallback, auto-confirms the file-replace sheet, and waits for both the save panel and the bounce progress window to close. Filename builder supports prefix/suffix/number/padding options and sanitizes track names.
 

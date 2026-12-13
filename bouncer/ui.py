@@ -278,6 +278,7 @@ class BouncerUI:
         # Kick off background loading before entering the mainloop so the
         # spinner starts animating as soon as the window first appears.
         self._start_loading()
+        self._start_update_check()
         self.root.mainloop()
 
     # ── Style ────────────────────────────────────────────────────────────────
@@ -387,6 +388,10 @@ class BouncerUI:
                  text="Check tracks to bounce — drag to reorder, double-click to rename",
                  fg=self.c_muted, bg=self.c_bg,
                  font=self.f_small).pack(fill="x")
+        # Shown only when the update check finds a newer release.
+        self._update_label = tk.Label(header, text="", fg=self.c_accent_hi,
+                                      bg=self.c_bg, font=self.f_small,
+                                      cursor="pointinghand")
 
         # ── Pack order determines resize priority.  Fixed sections are packed
         #    with side="bottom" first (bottommost first) so Tkinter reserves
@@ -659,6 +664,23 @@ class BouncerUI:
                 self.root.after(0, lambda: self._on_load_error(msg))
 
         threading.Thread(target=_run, daemon=True).start()
+
+    def _start_update_check(self) -> None:
+        """Ask GitHub for a newer release in the background; show a link if so."""
+        def _run():
+            from .updates import check_for_update
+            found = check_for_update()
+            if found:
+                self.root.after(0, lambda: self._show_update(*found))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _show_update(self, version: str, url: str) -> None:
+        self._update_label.configure(
+            text=f"Logic Bouncer {version} is available — click to download")
+        self._update_label.bind(
+            "<Button-1>", lambda e: subprocess.Popen(["open", url]))
+        self._update_label.pack(fill="x", pady=(4, 0))
 
     def set_load_status(self, text: str) -> None:
         """Update the status label from the background thread via root.after()."""
