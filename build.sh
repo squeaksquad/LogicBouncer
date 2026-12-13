@@ -10,7 +10,7 @@ TEAM_ID="H674XZA5GP"
 # Pinned by SHA-1 hash: two "Developer ID Application: Bryan DiMaio" certs
 # exist in the keychains, so the name alone is ambiguous to codesign.
 # This is the newer cert (issued 2026-05-29, expires 2031-05-30).
-SIGN_ID="4DBF22E41C477DA43E4CB4B3E48688C291AD0D0B"
+SIGN_ID="${SIGN_ID:-4DBF22E41C477DA43E4CB4B3E48688C291AD0D0B}"
 NOTARY_PROFILE="rew2mio-notary"
 APP_NAME="LogicBouncer"
 VERSION=$(python3 -c 'import re;print(re.search(r"__version__ = \"(.+?)\"", open("bouncer/__init__.py").read())[1])')
